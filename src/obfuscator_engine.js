@@ -1658,7 +1658,8 @@
       junkAst: options.junkAst !== false,
       antiTiming: options.antiTiming !== false,
       placeIdLock: typeof options.placeIdLock === 'string' ? options.placeIdLock.trim() : '',
-      forensicId: typeof options.forensicId === 'string' ? options.forensicId.trim() : ''
+      forensicId: typeof options.forensicId === 'string' ? options.forensicId.trim() : '',
+      loadingNotice: options.loadingNotice !== undefined ? Boolean(options.loadingNotice) : Boolean(options.doubleVmify)
     };
 
     const tokens = tokenize(source);
@@ -2102,19 +2103,23 @@
       encBytes = res.slice(0, n);
       checksum = (res[n] | (res[n + 1] << 8) | (res[n + 2] << 16) | (res[n + 3] << 24)) >>> 0;
     } else {
-      for (let i = 0; i < bytes.length; i++) {
-        checksum = (checksum ^ bytes[i]) & 0xFFFFF;
-        checksum = (checksum * chkPrime) & 0xFFFFF;
-      }
-      encBytes = new Uint8Array(bytes.length);
-      let ks = masterKey;
-      for (let i = 0; i < bytes.length; i++) {
-        ks = (ks * lcgA + lcgC) & 0xFFFFF;
-        const mask = ((ks >>> 12) ^ (i * streamMul)) & 0xFF;
-        encBytes[i] = (bytes[i] ^ mask) & 0xFF;
-      }
-      for (let i = 0; i < encBytes.length; i++) {
-        encBytes[i] = sbox[encBytes[i]];
+      if (isInnerFast) {
+        encBytes = new Uint8Array(bytes);
+      } else {
+        for (let i = 0; i < bytes.length; i++) {
+          checksum = (checksum ^ bytes[i]) & 0xFFFFF;
+          checksum = (checksum * chkPrime) & 0xFFFFF;
+        }
+        encBytes = new Uint8Array(bytes.length);
+        let ks = masterKey;
+        for (let i = 0; i < bytes.length; i++) {
+          ks = (ks * lcgA + lcgC) & 0xFFFFF;
+          const mask = ((ks >>> 12) ^ (i * streamMul)) & 0xFF;
+          encBytes[i] = (bytes[i] ^ mask) & 0xFF;
+        }
+        for (let i = 0; i < encBytes.length; i++) {
+          encBytes[i] = sbox[encBytes[i]];
+        }
       }
       if (!isInnerFast) {
         for (let i = 1; i < encBytes.length; i++) {
@@ -2577,7 +2582,7 @@
     bodyParts.push(`local ${v.rtSig}=${opts.antiSpy ? `((${v.type}(${v.pcallFn})==${encApiKey('function')} and 17 or 3)+(${v.type}(${v.sbyte})==${encApiKey('function')} and 31 or 5)+(${v.type}(${v.tconcat})==${encApiKey('function')} and 47 or 7)+(${v.sbyte}(${encApiKey('A')})==65 and 73 or 11))` : '0'};`);
     if (opts.antiHook) {
       bodyParts.push(`if ${v.type}(${v.pcallFn})~=${encApiKey('function')} or ${v.type}(${v.sbyte})~=${encApiKey('function')} or ${v.type}(${v.tconcat})~=${encApiKey('function')} or ${v.type}(${v.getmetatable})~=${encApiKey('function')} then return nil end;`);
-      bodyParts.push(`local ${v.dbgTbl}=${v.env}[${encApiKey('debug')}];if ${v.type}(${v.dbgTbl})==${encApiKey('table')} then local ${v.dbgInfo}=${v.dbgTbl}[${encApiKey('getinfo')}];if ${v.type}(${v.dbgInfo})==${encApiKey('function')} then local ${v.t4},${v.chkRef}=${v.pcallFn}(${v.dbgInfo},${v.type},${encApiKey('S')});if ${v.t4} and ${v.chkRef} and ${v.chkRef}.what then local ${v.chkFns}={${v.pcallFn},${v.sbyte},${v.schar},${v.tconcat},${v.tonumber},${v.select},${v.getmetatable}};for ${v.i}=1,#${v.chkFns} do local ${v.chkOk},${v.chkInfo}=${v.pcallFn}(${v.dbgInfo},${v.chkFns}[${v.i}],${encApiKey('S')});if ${v.chkOk} and ${v.chkInfo} and ${v.chkInfo}.what and ${v.chkInfo}.what~=${v.chkRef}.what then ${v.rtSig}=${v.bxor}(${v.rtSig},37);return nil end end end` + (opts.minify ? `;local ${v.lnOk},${v.lnInf}=${v.pcallFn}(${v.dbgInfo},2,${encApiKey('S')});if ${v.lnOk} and ${v.lnInf} and ${v.lnInf}.linedefined and ${v.lnInf}.lastlinedefined and ${v.lnInf}.linedefined>0 and ${v.lnInf}.lastlinedefined>${v.lnInf}.linedefined then ${v.rtSig}=${v.bxor}(${v.rtSig},53);return nil end` : '') + ` end end;`);
+      bodyParts.push(`local ${v.dbgTbl}=${v.env}[${encApiKey('debug')}];if ${v.type}(${v.dbgTbl})==${encApiKey('table')} then local ${v.dbgInfo}=${v.dbgTbl}[${encApiKey('getinfo')}];if ${v.type}(${v.dbgInfo})==${encApiKey('function')} then local ${v.t4},${v.chkRef}=${v.pcallFn}(${v.dbgInfo},${v.schar},${encApiKey('S')});if ${v.t4} and ${v.chkRef} and ${v.chkRef}.what then local ${v.chkFns}={${v.sbyte},${v.tconcat},${v.tonumber}};for ${v.i}=1,#${v.chkFns} do local ${v.chkOk},${v.chkInfo}=${v.pcallFn}(${v.dbgInfo},${v.chkFns}[${v.i}],${encApiKey('S')});if ${v.chkOk} and ${v.chkInfo} and ${v.chkInfo}.what and ${v.chkInfo}.what~=${v.chkRef}.what then ${v.rtSig}=${v.bxor}(${v.rtSig},37);return nil end end end end end;`);
     }
 
     // Optional Roblox PlaceId Lock (encrypted game.PlaceId check)
@@ -2631,9 +2636,9 @@
     const v8UnlayerBlock = isInnerFast ? '' : `if ${v.tamperFlag}==${obfNum(tamperOkVal)} and #${v.raw}>0 then local ${v.permTmp}={};local ${v.t6}=#${v.raw};for ${v.i}=0,${v.t6}-1 do ${v.permTmp}[${v.i}+1]=${v.raw}[((${v.i}*${obfNum(permA)}+${obfNum(permB)})%${v.t6})+1] end;${v.raw}=${v.permTmp};for ${v.i}=${v.t6},2,-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}-1]*${obfNum(fbMul)}+${obfNum(fbAdd)})%256) end end;`;
     const feistelBackBlock = isInnerFast ? '' : (v8UnlayerBlock + `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then for ${v.i}=1,#${v.raw}-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}+1]+${obfNum(feistelKey2)})%256) end end;`);
     const feistelFwdBlock = isInnerFast ? '' : `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then for ${v.i}=#${v.raw},2,-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}-1]+${obfNum(feistelKey1)})%256) end end;`;
-    const sboxBlock = `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then for ${v.i}=1,#${v.raw} do ${v.raw}[${v.i}]=${v.invSboxTbl}[${v.raw}[${v.i}]] end end;`;
-    const decryptBlock = `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then for ${v.i}=1,#${v.raw} do ${v.key}=(${v.key}*${obfNum(lcgA)}+${obfNum(lcgC)})%1048576;local ${v.cm}=${v.band}(${v.bxor}(${v.rshift}(${v.key},12),((${v.i}-1)*${obfNum(streamMul)})),255);` +
-      `local ${v.cv}=${v.bxor}(${v.raw}[${v.i}],${v.cm});${v.raw}[${v.i}]=${v.cv};${v.chk}=${v.bxor}(${v.chk},${v.cv});${v.chk}=(${v.chk}*${obfNum(chkPrime)})%1048576 end end;`;
+    const sboxBlock = isInnerFast ? '' : `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then for ${v.i}=1,#${v.raw} do ${v.raw}[${v.i}]=${v.invSboxTbl}[${v.raw}[${v.i}]] end end;`;
+    const decryptBlock = isInnerFast ? '' : (`if ${v.tamperFlag}==${obfNum(tamperOkVal)} then for ${v.i}=1,#${v.raw} do ${v.key}=(${v.key}*${obfNum(lcgA)}+${obfNum(lcgC)})%1048576;local ${v.cm}=${v.band}(${v.bxor}(${v.rshift}(${v.key},12),((${v.i}-1)*${obfNum(streamMul)})),255);` +
+      `local ${v.cv}=${v.bxor}(${v.raw}[${v.i}],${v.cm});${v.raw}[${v.i}]=${v.cv};${v.chk}=${v.bxor}(${v.chk},${v.cv});${v.chk}=(${v.chk}*${obfNum(chkPrime)})%1048576 end end;`);
 
     if (opts.controlFlowFlattening) {
       // V10 Shuffled CFF State Machine with Opaque Decoy States
@@ -2663,8 +2668,8 @@
       }
     }
 
-    if (opts.antiTiming) {
-      bodyParts.push(`if ${v.clkFn} and(${v.clkFn}()-${v.t0})>15.0 then return nil end;`);
+    if (opts.antiTiming && !isInnerFast && !options._isStage2) {
+      bodyParts.push(`if ${v.clkFn} and(${v.clkFn}()-${v.t0})>45.0 then return nil end;`);
     }
 
     // V10 Runtime Constant Table (ALL salts MBA-obfuscated & key-bound to vmChk + chk + rtSig!)
@@ -2760,6 +2765,9 @@
 
     const sep = opts.minify ? '' : '\n';
     let stage1 = bodyParts.join(sep);
+    if (opts.loadingNotice && !options.doubleVmify && !options._isStage2) {
+      stage1 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V10] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V10",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage1;
+    }
     if (opts.watermark && !options.doubleVmify) {
       const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
       stage1 = `--[[ ${cleanWm} ]]` + (opts.minify ? '' : '\n') + stage1;
@@ -2773,6 +2781,9 @@
         watermark: '',
         seed: (seed ^ 0x5A5A5A5A) >>> 0
       });
+      if (opts.loadingNotice) {
+        stage2 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V10] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V10",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage2;
+      }
       if (opts.watermark) {
         const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
         stage2 = `--[[ ${cleanWm} ]]` + (opts.minify ? '' : '\n') + stage2;
