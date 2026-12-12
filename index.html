@@ -313,12 +313,6 @@
 // Luau Virtualizing Obfuscator Engine (v4 Extreme Fortress VM)
 // Lexer -> Parser (Lua 5.1 + Luau) -> Bytecode Compiler -> 3-Round S-Box+Feistel+LCG VM + Active Anti-Tamper ("hell nahhhh")
 
-// Luau Virtualizing Obfuscator Engine (v4 Extreme Fortress VM)
-// Lexer -> Parser (Lua 5.1 + Luau) -> Bytecode Compiler -> 3-Round S-Box+Feistel+LCG VM + Active Anti-Tamper ("hell nahhhh")
-
-// Luau Virtualizing Obfuscator Engine (v4 Extreme Fortress VM)
-// Lexer -> Parser (Lua 5.1 + Luau) -> Bytecode Compiler -> 3-Round S-Box+Feistel+LCG VM + Active Anti-Tamper ("hell nahhhh")
-
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
     module.exports = factory();
@@ -1073,10 +1067,12 @@
     'CALL', 'CALL_1', 'CALL_2', 'CALL_3', 'RETURN', 'RETURN_1', 'CLOSURE', 'VARARG',
     'FORPREP', 'FORLOOP', 'TFORLOOP',
     'SUPER_GETG_LOADK', 'SUPER_LOADK_RET', 'SUPER_LOADK_SETG',
-    'SUPER_EQ_JMP', 'SUPER_LT_JMP', 'SUPER_LE_JMP', 'SUPER_TEST_JMP'
+    'SUPER_EQ_JMP', 'SUPER_LT_JMP', 'SUPER_LE_JMP', 'SUPER_TEST_JMP',
+    'SUPER_LOADK_ADD', 'SUPER_LOADK_SUB', 'SUPER_LOADK_CALL',
+    'SUPER_MOVE_CALL', 'SUPER_MOVE_RET', 'SUPER_NEWT_SETG'
   ];
 
-  const FAKE_OPS = Array.from({ length: 32 }, (_, i) => 'FAKE' + i);
+  const FAKE_OPS = Array.from({ length: 40 }, (_, i) => 'FAKE' + i);
 
   function compileChunk(ast, rng, opts) {
     function compileProto(params, isVararg, body) {
@@ -1959,7 +1955,9 @@
       mbaNumbers: options.mbaNumbers !== false,
       superoperators: options.superoperators !== false,
       junkInjection: options.junkInjection !== false,
-      fakeOpcodeCount: options.fakeOpcodeCount !== undefined ? Math.max(0, Math.min(32, Number(options.fakeOpcodeCount))) : 32,
+      fakeOpcodeCount: options.fakeOpcodeCount !== undefined ? Math.max(0, Math.min(40, Number(options.fakeOpcodeCount))) : 40,
+      ephemeralConstants: options.ephemeralConstants !== false,
+      envProxy: options.envProxy !== false,
       decoyPrototypes: options.decoyPrototypes !== undefined ? Math.max(0, Math.min(6, Number(options.decoyPrototypes))) : 3,
       identStyle: options.identStyle || 'lIlI',
       varPrefix: sanitizePrefix(options.varPrefix || ''),
@@ -2138,6 +2136,42 @@
             }
             if (cur.op === 'LOADK' && nxt.op === 'SETGLOBAL' && nxt.a === cur.a) {
               newCode.push({ op: 'SUPER_LOADK_SETG', a: cur.a, b: cur.b, c: nxt.b });
+              oldToNew[i + 1] = newCode.length - 1;
+              i += 2;
+              continue;
+            }
+            if (cur.op === 'LOADK' && nxt.op === 'ADD' && nxt.a === nxt.b && nxt.c === cur.a && cur.a !== nxt.a) {
+              newCode.push({ op: 'SUPER_LOADK_ADD', a: nxt.a, b: cur.a, c: cur.b });
+              oldToNew[i + 1] = newCode.length - 1;
+              i += 2;
+              continue;
+            }
+            if (cur.op === 'LOADK' && nxt.op === 'SUB' && nxt.a === nxt.b && nxt.c === cur.a && cur.a !== nxt.a) {
+              newCode.push({ op: 'SUPER_LOADK_SUB', a: nxt.a, b: cur.a, c: cur.b });
+              oldToNew[i + 1] = newCode.length - 1;
+              i += 2;
+              continue;
+            }
+            if (cur.op === 'LOADK' && nxt.op === 'CALL' && nxt.b === 2 && cur.a === nxt.a + 1) {
+              newCode.push({ op: 'SUPER_LOADK_CALL', a: nxt.a, b: cur.b, c: nxt.c });
+              oldToNew[i + 1] = newCode.length - 1;
+              i += 2;
+              continue;
+            }
+            if (cur.op === 'MOVE' && nxt.op === 'CALL' && nxt.b === 2 && cur.a === nxt.a + 1) {
+              newCode.push({ op: 'SUPER_MOVE_CALL', a: nxt.a, b: cur.b, c: nxt.c });
+              oldToNew[i + 1] = newCode.length - 1;
+              i += 2;
+              continue;
+            }
+            if (cur.op === 'MOVE' && nxt.op === 'RETURN' && nxt.a === cur.a && nxt.b === 2) {
+              newCode.push({ op: 'SUPER_MOVE_RET', a: cur.a, b: cur.b, c: 0 });
+              oldToNew[i + 1] = newCode.length - 1;
+              i += 2;
+              continue;
+            }
+            if (cur.op === 'NEWTABLE' && nxt.op === 'SETGLOBAL' && nxt.a === cur.a) {
+              newCode.push({ op: 'SUPER_NEWT_SETG', a: cur.a, b: nxt.b, c: 0 });
               oldToNew[i + 1] = newCode.length - 1;
               i += 2;
               continue;
@@ -2642,7 +2676,7 @@
       'readUp', 'writeUp', 'uArg', 'uVal',
       'exec', 'proto', 'upvals', 'R', 'args', 'narg', 'np', 'consts', 'code', 'protos', 'pc', 'top', 'openUp', 'closeUp',
       'cFrom', 'ck', 'cu', 'ins', 'op', 'a', 'b', 'c', 'i',
-      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerEnv', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo', 'outerA', 'outerB', 'pStride', 'pMod', 'p_pstride', 'p_pmod', 'p_cstride', 'pCStride', 'p_ndc', 'p_rs', 'p_rn', 'p_rk', 'rSync', 'roll', 'rsVal', 'rmFn', 'rmArg', 'S', 'sp', 'osTbl', 'clkFn', 't0', 'gmRef', 'pidVal', 'shN', 'shT', 'shI', 'charLut', 'sOut', 'sF', 'lnOk', 'lnInf', 'sPrev', 'sByte', 'joinTree', 'jtA', 'jtN', 'jtK', 'jtI', 'alphaT', 'alphaBuf', 'dbgLuau'
+      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerEnv', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo', 'outerA', 'outerB', 'pStride', 'pMod', 'p_pstride', 'p_pmod', 'p_cstride', 'pCStride', 'p_ndc', 'p_rs', 'p_rn', 'p_rk', 'rSync', 'roll', 'rsVal', 'rmFn', 'rmArg', 'S', 'sp', 'osTbl', 'clkFn', 't0', 'gmRef', 'pidVal', 'shN', 'shT', 'shI', 'charLut', 'sOut', 'sF', 'lnOk', 'lnInf', 'sPrev', 'sByte', 'joinTree', 'jtA', 'jtN', 'jtK', 'jtI', 'alphaT', 'alphaBuf', 'dbgLuau', 'setmt', 'envSnap', 'envProxy', 'envKey', 'envVal', 'snapKeys'
     ];
     for (const s of symList) v[s] = g();
 
@@ -2830,7 +2864,13 @@
       SUPER_EQ_JMP: cmpJmpHandler('=='),
       SUPER_LT_JMP: cmpJmpHandler('<'),
       SUPER_LE_JMP: cmpJmpHandler('<='),
-      SUPER_TEST_JMP: `if(not ${R(v.a)})~=(${v.c}~=0)then ${v.pc}=${v.pc}+${v.b} end`
+      SUPER_TEST_JMP: `if(not ${R(v.a)})~=(${v.c}~=0)then ${v.pc}=${v.pc}+${v.b} end`,
+      SUPER_LOADK_ADD: `local ${v.t1}=${getConstExpr(`${v.c}+1`)};${R(v.b)}=${v.t1};${R(v.a)}=${R(v.a)}+${v.t1}`,
+      SUPER_LOADK_SUB: `local ${v.t1}=${getConstExpr(`${v.c}+1`)};${R(v.b)}=${v.t1};${R(v.a)}=${R(v.a)}-${v.t1}`,
+      SUPER_LOADK_CALL: `local ${v.t4}=${getConstExpr(`${v.b}+1`)};${R(`${v.a}+1`)}=${v.t4};local ${v.sF}=${R(v.a)};if ${v.c}==1 then ${v.sF}(${v.t4}) elseif ${v.c}==2 then ${R(v.a)}=${v.sF}(${v.t4}) else local ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.t4}));if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end end`,
+      SUPER_MOVE_CALL: `local ${v.t4}=${R(v.b)};${R(`${v.a}+1`)}=${v.t4};local ${v.sF}=${R(v.a)};if ${v.c}==1 then ${v.sF}(${v.t4}) elseif ${v.c}==2 then ${R(v.a)}=${v.sF}(${v.t4}) else local ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.t4}));if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end end`,
+      SUPER_MOVE_RET: `${v.closeUp}(0);return ${R(v.b)}`,
+      SUPER_NEWT_SETG: `local ${v.t1}={};${R(v.a)}=${v.t1};${v.env}[${getConstExpr(`${v.b}+1`)}]=${v.t1}`
     };
 
     // V10 Indistinguishable Fake/Decoy Opcodes (ALL use R(...) and real VM primitives!)
@@ -2866,21 +2906,43 @@
     opHandlers.FAKE29 = `local ${v.t1}=${R(v.a)};${v.t1}[${R(v.c)}]=${R(v.b)}`;
     opHandlers.FAKE30 = `local ${v.t1}=${R(v.b)};for ${v.i}=${v.b}+1,${v.c} do ${v.t1}=${v.t1}..${R(v.i)} end;${R(v.a)}=${v.t1}`;
     opHandlers.FAKE31 = `${v.closeUp}(${v.a});return ${R(v.b)}`;
+    opHandlers.FAKE32 = `local ${v.t1}=${getConstExpr(`${v.c}+1`)};${R(v.b)}=${v.t1};${R(v.a)}=${R(v.a)}*${v.t1}`;
+    opHandlers.FAKE33 = `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${R(v.c)}=${v.t1};${R(v.a)}=${R(v.a)}+${v.t1}`;
+    opHandlers.FAKE34 = `local ${v.t4}=${getConstExpr(`${v.b}+1`)};${R(`${v.a}+1`)}=${v.t4};local ${v.sF}=${R(v.a)};if ${v.c}==2 then ${R(v.a)}=${v.sF}(${v.t4}) end`;
+    opHandlers.FAKE35 = `local ${v.t4}=${R(v.b)};${R(`${v.a}+1`)}=${v.t4};local ${v.sF}=${R(v.a)};if ${v.c}==1 then ${v.sF}(${v.t4}) end`;
+    opHandlers.FAKE36 = `local ${v.t1}={};${R(v.a)}=${v.t1};${v.env}[${getConstExpr(`${v.c}+1`)}]=${v.t1}`;
+    opHandlers.FAKE37 = `${v.closeUp}(0);if ${opaqueTrue()} then return ${R(v.a)} else return ${R(v.b)} end`;
+    opHandlers.FAKE38 = `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${R(v.a)}=(${v.t1}==${kRef('envLit')})and ${v.env} or ${v.env}[${v.t1}];${R(`${v.a}+1`)}=${R(v.c)}`;
+    opHandlers.FAKE39 = `if((${R(v.b)}~=${R(v.c)})==(${v.a}~=0))then ${v.pc}=${v.pc}+${v.b} end`;
 
     function obfNumFast(num) {
       const k1 = rng.nextInt(23, 991);
       const k2 = rng.nextInt(11, 499);
       return rng.nextInt(0, 1) === 0 ? `(${num + k1 - k2}-${k1}+${k2})` : `(${num - k1}+${k1})`;
     }
+    const decoyLeafPool = activeFakes.length > 0 ? activeFakes : ['FAKE0', 'FAKE1', 'FAKE4'];
+    function wrapLeaf(codeStr) {
+      if (opts.junkInjection && !isInnerFast && rng.nextInt(0, 3) === 0) {
+        const fakeOp = decoyLeafPool[rng.nextInt(0, decoyLeafPool.length - 1)];
+        return `if ${opaqueTrue()} then ${codeStr} else ${opHandlers[fakeOp]} end`;
+      }
+      return codeStr;
+    }
     function buildDispatchTree(lo, hi) {
-      if (lo === hi) return opHandlers[opPerm[lo]];
+      if (lo === hi) return wrapLeaf(opHandlers[opPerm[lo]]);
       if (hi - lo === 1) {
-        return `if ${v.op}==${obfNumFast(lo)} then ${opHandlers[opPerm[lo]]} else ${opHandlers[opPerm[hi]]} end`;
+        if (rng.nextInt(0, 1) === 0) {
+          return `if ${v.op}==${obfNumFast(lo)} then ${wrapLeaf(opHandlers[opPerm[lo]])} else ${wrapLeaf(opHandlers[opPerm[hi]])} end`;
+        }
+        return `if ${v.op}~=${obfNumFast(lo)} then ${wrapLeaf(opHandlers[opPerm[hi]])} else ${wrapLeaf(opHandlers[opPerm[lo]])} end`;
       }
       const span = hi - lo;
       const quarter = Math.max(1, span >> 2);
       const mid = rng.nextInt(lo + quarter, hi - quarter);
-      return `if ${v.op}<=${obfNumFast(mid)} then ${buildDispatchTree(lo, mid)} else ${buildDispatchTree(mid + 1, hi)} end`;
+      if (rng.nextInt(0, 1) === 0) {
+        return `if ${v.op}<=${obfNumFast(mid)} then ${buildDispatchTree(lo, mid)} else ${buildDispatchTree(mid + 1, hi)} end`;
+      }
+      return `if ${v.op}>${obfNumFast(mid)} then ${buildDispatchTree(mid + 1, hi)} else ${buildDispatchTree(lo, mid)} end`;
     }
 
     const dispatchCode = buildDispatchTree(0, opPerm.length - 1);
@@ -2893,7 +2955,7 @@
     bodyParts.push(`local function ${v.decKey}(${v.dkT},${v.dkK})local ${v.dkR}="";for ${v.dkI}=1,#${v.dkT} do ${v.dkR}=${v.dkR}..${v.charLut}[${decKeyExpr}] end;return ${v.dkR} end;`);
     bodyParts.push(`local ${v.floor}=${v.env}[${encApiKey('math')}][${encApiKey('floor')}];`);
     bodyParts.push(`local ${v.sbyte},${v.ssub}=${v.env}[${encApiKey('string')}][${encApiKey('byte')}],${v.env}[${encApiKey('string')}][${encApiKey('sub')}];`);
-    bodyParts.push(`local ${v.select},${v.type},${v.getmetatable},${v.tonumber},${v.pairsFn}=${v.env}[${encApiKey('select')}],${v.env}[${encApiKey('type')}],${v.env}[${encApiKey('getmetatable')}],${v.env}[${encApiKey('tonumber')}],${v.env}[${encApiKey('pairs')}];`);
+    bodyParts.push(`local ${v.select},${v.type},${v.getmetatable},${v.tonumber},${v.pairsFn},${v.setmt}=${v.env}[${encApiKey('select')}],${v.env}[${encApiKey('type')}],${v.env}[${encApiKey('getmetatable')}],${v.env}[${encApiKey('tonumber')}],${v.env}[${encApiKey('pairs')}],${v.env}[${encApiKey('setmetatable')}];`);
     bodyParts.push(`local ${v.printFn},${v.pcallFn}=${v.env}[${encApiKey('print')}],${v.env}[${encApiKey('pcall')}];`);
     bodyParts.push(`local ${v.unpack}=${v.env}[${encApiKey('table')}][${encApiKey('unpack')}]or ${v.env}[${encApiKey('unpack')}];`);
     bodyParts.push(`local ${v.packFn}=function(...)return{...},${v.select}(${encApiKey('#')},...)end;`);
@@ -3038,11 +3100,13 @@
       `local ${v.mant}=((${v.b7}%16)*281474976710656)+(${v.b6}*1099511627776)+(${v.b5}*4294967296)+(${v.b4}*16777216.0)+(${v.b3}*65536)+(${v.b2}*256)+${v.b1};` +
       `if ${v.exp}==0 then if ${v.mant}==0 then return ${v.sign}*0 else return ${v.sign}*(${v.mant}*(2^-1074)) end elseif ${v.exp}==2047 then return(${v.mant}==0)and(${v.sign}*(1/0))or(0/0) else local ${v.fv}=${v.sign}*((1+${v.mant}/4503599627370496)*(2^(${v.exp}-1023)));if ${v.fv}%1==0 and ${v.fv}>=-2147483648 and ${v.fv}<=2147483647 then return ${v.floor}(${v.fv}) end;return ${v.fv} end end;`);
 
-    // V10 S-Box + Rolling Feedback String Decryption + O(N) table.concat + Private Closure Cache
-    bodyParts.push(`local ${v.strCache}={};`);
+    // V11 Ephemeral Zero-Cache S-Box + Rolling Feedback String Decryption (NO plaintext string cache in memory!)
+    if (!opts.ephemeralConstants) { bodyParts.push(`local ${v.strCache}={};`); }
     if (opts.constantEncryption) {
+      const cacheHit = opts.ephemeralConstants ? '' : `local ${v.t5}=${v.strCache}[${v.t2}];if ${v.t5}~=nil then return ${v.t5} end;`;
+      const cacheSet = opts.ephemeralConstants ? '' : `${v.strCache}[${v.t2}]=${v.sF};`;
       bodyParts.push(`local function ${v.rstr}()local ${v.sl}=${v.ru32}();local ${v.sk}=${v.bxor}(${v.raw}[${v.pos}]+0,${kRef('strSeedXor')});local ${v.t5}=${v.pos};${v.pos}=${v.t5}+1+${v.sl};local ${v.st}={};for ${v.i}=1,${v.sl} do ${v.st}[${v.i}]=${v.raw}[${v.t5}+${v.i}]+0 end;return{${obfNum(strMarker)},${v.sk},${v.st}} end;`);
-      bodyParts.push(`local function ${v.decStr}(${v.p_cs},${v.t1})local ${v.t2}=${v.p_cs}[${v.t1}];if ${v.t2}==nil then ${v.trapFn}();return "" end;if ${v.type}(${v.t2})==${encApiKey('table')} then local ${v.t5}=${v.strCache}[${v.t2}];if ${v.t5}~=nil then return ${v.t5} end;if ${v.t2}[1]==${obfNum(strMarker)} then local ${v.t3}=${v.t2}[2];local ${v.t4}=${v.t2}[3];local ${v.sOut}={};local ${v.sPrev}=${v.t3};local ${v.t6}=#${v.t4};for ${v.i}=${v.t6},1,-1 do local ${v.sByte}=${v.bxor}(${v.invSboxTbl}[${v.t4}[${v.i}]],(${v.sPrev}*${kRef('strFbMul')}+${v.t3}+(${v.t6}-${v.i})*${kRef('strMul')})%256);${v.sPrev}=${v.sByte};${v.sOut}[${v.t6}-${v.i}+1]=${v.charLut}[${v.sByte}] end;local ${v.sF}=${v.joinTree}(${v.sOut});${v.strCache}[${v.t2}]=${v.sF};return ${v.sF} elseif ${v.t2}[1]==${obfNum(strSplitMarker)} then local ${v.sOut}={};local ${v.shN}=0;local ${v.shT}=${v.t2}[2];for ${v.shI}=1,#${v.shT} do local ${v.t3}=${v.shT}[${v.shI}][2];local ${v.t4}=${v.shT}[${v.shI}][3];local ${v.sPrev}=${v.t3};local ${v.t6}=#${v.t4};for ${v.i}=${v.t6},1,-1 do local ${v.sByte}=${v.bxor}(${v.invSboxTbl}[${v.t4}[${v.i}]],(${v.sPrev}*${kRef('strFbMul')}+${v.t3}+(${v.t6}-${v.i})*${kRef('strMul')})%256);${v.sPrev}=${v.sByte};${v.shN}=${v.shN}+1;${v.sOut}[${v.shN}]=${v.charLut}[${v.sByte}] end end;local ${v.sF}=${v.joinTree}(${v.sOut});${v.strCache}[${v.t2}]=${v.sF};return ${v.sF} end end;return ${v.t2} end;`);
+      bodyParts.push(`local function ${v.decStr}(${v.p_cs},${v.t1})local ${v.t2}=${v.p_cs}[${v.t1}];if ${v.t2}==nil then ${v.trapFn}();return "" end;if ${v.type}(${v.t2})==${encApiKey('table')} then ${cacheHit}if ${v.t2}[1]==${obfNum(strMarker)} then local ${v.t3}=${v.t2}[2];local ${v.t4}=${v.t2}[3];local ${v.sOut}={};local ${v.sPrev}=${v.t3};local ${v.t6}=#${v.t4};for ${v.i}=${v.t6},1,-1 do local ${v.sByte}=${v.bxor}(${v.invSboxTbl}[${v.t4}[${v.i}]],(${v.sPrev}*${kRef('strFbMul')}+${v.t3}+(${v.t6}-${v.i})*${kRef('strMul')})%256);${v.sPrev}=${v.sByte};${v.sOut}[${v.t6}-${v.i}+1]=${v.charLut}[${v.sByte}] end;local ${v.sF}=${v.joinTree}(${v.sOut});${cacheSet}return ${v.sF} elseif ${v.t2}[1]==${obfNum(strSplitMarker)} then local ${v.sOut}={};local ${v.shN}=0;local ${v.shT}=${v.t2}[2];for ${v.shI}=1,#${v.shT} do local ${v.t3}=${v.shT}[${v.shI}][2];local ${v.t4}=${v.shT}[${v.shI}][3];local ${v.sPrev}=${v.t3};local ${v.t6}=#${v.t4};for ${v.i}=${v.t6},1,-1 do local ${v.sByte}=${v.bxor}(${v.invSboxTbl}[${v.t4}[${v.i}]],(${v.sPrev}*${kRef('strFbMul')}+${v.t3}+(${v.t6}-${v.i})*${kRef('strMul')})%256);${v.sPrev}=${v.sByte};${v.shN}=${v.shN}+1;${v.sOut}[${v.shN}]=${v.charLut}[${v.sByte}] end end;local ${v.sF}=${v.joinTree}(${v.sOut});${cacheSet}return ${v.sF} end end;return ${v.t2} end;`);
     } else {
       bodyParts.push(`local function ${v.rstr}()local ${v.sl}=${v.ru32}();local ${v.sk}=${v.bxor}(${v.ru8}(),${kRef('strSeedXor')});local ${v.st}={};for ${v.i}=1,${v.sl} do ${v.st}[${v.i}]=${v.ru8}() end;local ${v.sOut}={};local ${v.sPrev}=${v.sk};for ${v.i}=${v.sl},1,-1 do local ${v.sByte}=${v.bxor}(${v.invSboxTbl}[${v.st}[${v.i}]],(${v.sPrev}*${kRef('strFbMul')}+${v.sk}+(${v.sl}-${v.i})*${kRef('strMul')})%256);${v.sPrev}=${v.sByte};${v.sOut}[${v.sl}-${v.i}+1]=${v.charLut}[${v.sByte}] end;return ${v.joinTree}(${v.sOut}) end;`);
     }
@@ -3083,7 +3147,22 @@
     const hbExpected = ((opSalt2 ^ (aSalt2 & 0xFF) ^ (bSalt2 & 0xFF) ^ (cSalt2 & 0xFF) ^ (vmHash & 0xFF) ^ (checksum & 0xFF)) & 0xFF);
     const outerSealK = rng.nextInt(41, 491);
     bodyParts.push(`local ${v.t1}=${v.bxor}(${v.bxor}(${v.bxor}(${v.bxor}(${v.bxor}(${kRef('opSalt2Dyn')},${v.band}(${kRef('aSalt2Dyn')},255)),${v.band}(${kRef('bSalt2Dyn')},255)),${v.band}(${kRef('cSalt2Dyn')},255)),${v.band}(${v.vmChk},255)),${v.band}(${v.chk},255));if ${v.t1}~=${obfNum(hbExpected)} or ${v.tamperFlag}~=${obfNum(tamperOkVal)} or ${v.type}(${v.trapTbl})~=${encApiKey('table')} or #${v.trapTbl}~=${obfNum(trapTotalLen)} or ${v.type}(${v.trapFn})~=${encApiKey('function')} or ${v.type}(${v.pairsFn})~=${encApiKey('function')} or ${v.type}(${v.packFn})~=${encApiKey('function')} or ${v.type}(${v.unpack})~=${encApiKey('function')} or ${v.type}(${v.select})~=${encApiKey('function')} or ${v.type}(${v.tonumber})~=${encApiKey('function')} or ${v.type}(${v.getmetatable})~=${encApiKey('function')} or ${v.type}(${v.floor})~=${encApiKey('function')} or ${v.type}(${v.ssub})~=${encApiKey('function')} or ${v.type}(${v.schar})~=${encApiKey('function')} or ${v.type}(${v.band})~=${encApiKey('function')} or ${v.type}(${v.bxor})~=${encApiKey('function')} or ${v.type}(${v.lshift})~=${encApiKey('function')} or ${v.type}(${v.rshift})~=${encApiKey('function')} or ${v.type}(${v.root})~=${encApiKey('table')} or ${v.type}(${v.root}[${idxCode}])~=${encApiKey('table')} or #${v.root}[${idxCode}]==0 then return nil end;`);
-    bodyParts.push(`return{${v.exec}(${v.root},${v.env},{}),${v.pcallFn},${v.packFn},${v.trapFn},${v.t1}};`);
+    if (opts.envProxy) {
+      const protectedGlobals = [
+        'print', 'warn', 'error', 'assert', 'pcall', 'xpcall',
+        'pairs', 'ipairs', 'next', 'type', 'typeof', 'tostring', 'tonumber',
+        'select', 'unpack', 'setmetatable', 'getmetatable', 'rawget', 'rawset',
+        'rawequal', 'rawlen', 'math', 'string', 'table', 'bit32', 'utf8',
+        'coroutine', 'os', 'task', 'tick', 'time', 'wait', 'delay', 'spawn',
+        'game', 'workspace', 'script', 'Instance', 'Vector3', 'Vector2',
+        'CFrame', 'Color3', 'UDim', 'UDim2', 'Enum', 'TweenInfo', 'Random',
+        'DateTime', 'buffer', 'require'
+      ];
+      bodyParts.push(`local ${v.envProxy}=${v.env};if ${v.type}(${v.setmt})==${encApiKey('function')} then local ${v.envSnap}={};local ${v.snapKeys}={${protectedGlobals.map(k => encApiKey(k)).join(',')}};for ${v.i}=1,#${v.snapKeys} do local ${v.envKey}=${v.snapKeys}[${v.i}];local ${v.envVal}=${v.env}[${v.envKey}];if ${v.envVal}~=nil then ${v.envSnap}[${v.envKey}]=${v.envVal} end end;${v.envProxy}=${v.setmt}({},{[${encApiKey('__index')}]=function(_,${v.envKey})local ${v.envVal}=${v.envSnap}[${v.envKey}];if ${v.envVal}~=nil then return ${v.envVal} end;return ${v.env}[${v.envKey}] end,[${encApiKey('__newindex')}]=function(_,${v.envKey},${v.envVal})if ${v.envSnap}[${v.envKey}]~=nil then ${v.envSnap}[${v.envKey}]=${v.envVal} else ${v.env}[${v.envKey}]=${v.envVal} end end,[${encApiKey('__metatable')}]=${encApiKey('AegisV11')}}) end;`);
+      bodyParts.push(`return{${v.exec}(${v.root},${v.envProxy},{}),${v.pcallFn},${v.packFn},${v.trapFn},${v.t1}};`);
+    } else {
+      bodyParts.push(`return{${v.exec}(${v.root},${v.env},{}),${v.pcallFn},${v.packFn},${v.trapFn},${v.t1}};`);
+    }
     const oNum = (n) => { const d = rng.nextInt(13, 311); return `(${n + d}-${d})`; };
     const outerTrapExpr = outerTrapMode === 0
       ? `(${v.outerT}[${oNum(outerTrapOff)}+${v.outerI}*${oNum(outerTrapStride)}+1]-(${oNum(outerTrapKey)}+${v.outerI}*${oNum(outerTrapMul)}+${v.outerI}*${v.outerI}*${oNum(outerTrapQuad)}))%256`
@@ -3095,7 +3174,7 @@
     const sep = opts.minify ? '' : '\n';
     let stage1 = bodyParts.join(sep);
     if (opts.loadingNotice && !options.doubleVmify && !options._isStage2) {
-      stage1 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V10] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V10",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage1;
+      stage1 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V11] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V11",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage1;
     }
     if (opts.watermark && !options.doubleVmify) {
       const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
@@ -3111,7 +3190,7 @@
         seed: (seed ^ 0x5A5A5A5A) >>> 0
       });
       if (opts.loadingNotice) {
-        stage2 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V10] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V10",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage2;
+        stage2 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V11] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V11",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage2;
       }
       if (opts.watermark) {
         const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
