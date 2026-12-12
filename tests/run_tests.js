@@ -88,4 +88,4 @@ for (const t of tests) {
   console.log(`PASS: ${t.name} (VM1=${obf1.length}, VM2=${obf2.length})`);
 }
 
-console.log(`\nAll ${passed}/${tests.length} V7 obfuscator engine tests passed!`);
+console.log(`\nAll ${passed}/${tests.length} V10 Aegis obfuscator engine tests passed!`);
