@@ -3174,7 +3174,7 @@
     const sep = opts.minify ? '' : '\n';
     let stage1 = bodyParts.join(sep);
     if (opts.loadingNotice && !options.doubleVmify && !options._isStage2) {
-      stage1 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V11] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V11",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage1;
+      stage1 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V11] Loading... May take some time.") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V11",Text="May take some time...",Duration=5}) end end);if __nE.task and __nE.task.wait then __nE.task.wait(5) end end;` + (opts.minify ? '' : '\n') + stage1;
     }
     if (opts.watermark && !options.doubleVmify) {
       const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
@@ -3190,7 +3190,7 @@
         seed: (seed ^ 0x5A5A5A5A) >>> 0
       });
       if (opts.loadingNotice) {
-        stage2 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V11] Script yukleniyor, buyuk kodlarda birkac saniye surebilir...") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V11",Text="Script yukleniyor, birkac saniye surebilir...",Duration=4}) end end) end;` + (opts.minify ? '' : '\n') + stage2;
+        stage2 = `local __nE=(getfenv and getfenv(0))or _ENV or _G;if __nE and __nE.print then __nE.print("[Aegis V11] Loading... May take some time.") end;if __nE and __nE.pcall and __nE.game then __nE.pcall(function() local __sg=__nE.game:GetService("StarterGui");if __sg and __sg.SetCore then __sg:SetCore("SendNotification",{Title="Aegis V11",Text="May take some time...",Duration=5}) end end);if __nE.task and __nE.task.wait then __nE.task.wait(5) end end;` + (opts.minify ? '' : '\n') + stage2;
       }
       if (opts.watermark) {
         const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
