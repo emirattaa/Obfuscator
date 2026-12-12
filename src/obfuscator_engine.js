@@ -2543,7 +2543,7 @@
       FORPREP: `${R(v.a)}=${R(v.a)}-${R(`${v.a}+2`)};${v.pc}=${v.pc}+${v.b}`,
       FORLOOP: `local ${v.t1}=${R(`${v.a}+2`)};local ${v.t2}=${R(v.a)}+${v.t1};${R(v.a)}=${v.t2};local ${v.t3}=${R(`${v.a}+1`)};` +
         `if(${v.t1}>0 and ${v.t2}<=${v.t3})or(${v.t1}<=0 and ${v.t2}>=${v.t3})then ${v.pc}=${v.pc}+${v.b};${R(`${v.a}+3`)}=${v.t2} end`,
-      TFORLOOP: `if ${v.type}(${R(v.a)})==${encApiKey('table')} then local ${v.t3}=${v.getmetatable}(${R(v.a)});if not(${v.t3} and ${v.t3}.__call)then ${R(`${v.a}+1`)}=${R(v.a)};${R(v.a)}=${v.env}[${encApiKey('next')}];${R(`${v.a}+2`)}=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${R(v.a)}(${R(`${v.a}+1`)},${R(`${v.a}+2`)}));` +
+      TFORLOOP: `if ${v.type}(${R(v.a)})==${encApiKey('table')} then local ${v.t3}=${v.getmetatable}(${R(v.a)});if ${v.type}(${v.t3})==${encApiKey('table')} and ${v.t3}[${encApiKey('__iter')}] then local ${v.t4},${v.t5},${v.t6}=${v.t3}[${encApiKey('__iter')}](${R(v.a)});${R(v.a)}=${v.t4};${R(`${v.a}+1`)}=${v.t5};${R(`${v.a}+2`)}=${v.t6} elseif not(${v.type}(${v.t3})==${encApiKey('table')} and ${v.t3}[${encApiKey('__call')}]) then ${R(`${v.a}+1`)}=${R(v.a)};${R(v.a)}=${v.env}[${encApiKey('next')}];${R(`${v.a}+2`)}=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${R(v.a)}(${R(`${v.a}+1`)},${R(`${v.a}+2`)}));` +
         `for ${v.i}=1,${v.c} do ${R(`${v.a}+2+${v.i}`)}=${v.t1}[${v.i}] end;` +
         `if ${R(`${v.a}+3`)}~=nil then ${R(`${v.a}+2`)}=${R(`${v.a}+3`)} else ${v.pc}=${v.pc}+1 end`,
       SUPER_GETG_LOADK: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${R(v.a)}=(${v.t1}==${kRef('envLit')})and ${v.env} or ${v.env}[${v.t1}];${R(`${v.a}+1`)}=${getConstExpr(`${v.c}+1`)}`,
@@ -2706,7 +2706,7 @@
 
     const decodeBlock = `if #${v.alpha}~=64 or ${v.type}(${v.payload})~=${encApiKey('string')} then ${v.tamperFlag}=0 end;` +
       `local ${v.plen}=#${v.payload};if ${v.plen}%4~=0 then ${v.tamperFlag}=0 end;` +
-      `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then local ${v.t5}=0;for ${v.i}=1,${v.plen},4 do local ${v.c1}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i})];local ${v.c2}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+1)];local ${v.c3}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+2)];local ${v.c4}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+3)];` +
+      `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then local ${v.t5}=0;${isInnerFast ? `local ${v.t4}=${v.env}[${encApiKey('task')}];${v.t4}=${v.t4} and ${v.t4}[${encApiKey('wait')}];` : ''}for ${v.i}=1,${v.plen},4 do ${isInnerFast ? `if ${v.t4} and ${v.i}>1 and ${v.i}%12000==1 then ${v.t4}() end;` : ''}local ${v.c1}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i})];local ${v.c2}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+1)];local ${v.c3}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+2)];local ${v.c4}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+3)];` +
       `if not(${v.c1} and ${v.c2} and ${v.c3} and ${v.c4})then ${v.tamperFlag}=0;break end;` +
       `local ${v.cn}=${v.c1}*262144+${v.c2}*4096+${v.c3}*64+${v.c4};${v.t5}=${v.t5}+1;${v.raw}[${v.t5}]=${v.band}(${v.rshift}(${v.cn},16),255);${v.t5}=${v.t5}+1;${v.raw}[${v.t5}]=${v.band}(${v.rshift}(${v.cn},8),255);${v.t5}=${v.t5}+1;${v.raw}[${v.t5}]=${v.band}(${v.cn},255) end;` +
       `for ${v.i}=1,${v.pad} do ${v.raw}[#${v.raw}]=nil end end;`;
