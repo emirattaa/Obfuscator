@@ -1,0 +1,2574 @@
+// Luau Virtualizing Obfuscator Engine (v4 Extreme Fortress VM)
+// Lexer -> Parser (Lua 5.1 + Luau) -> Bytecode Compiler -> 3-Round S-Box+Feistel+LCG VM + Active Anti-Tamper ("hell nahhhh")
+
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.LuauObfuscator = factory();
+  }
+}(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  // =========================================================================
+  // 1. PRNG & Crypto Helpers
+  // =========================================================================
+  function createRNG(seed) {
+    let s = (seed >>> 0) || 0x9E3779B9;
+    return {
+      nextU32() {
+        s ^= s << 13; s >>>= 0;
+        s ^= s >>> 17; s >>>= 0;
+        s ^= s << 5; s >>>= 0;
+        return s >>> 0;
+      },
+      nextInt(min, max) {
+        return min + (this.nextU32() % (max - min + 1));
+      },
+      shuffle(arr) {
+        const a = arr.slice();
+        for (let i = a.length - 1; i > 0; i--) {
+          const j = this.nextInt(0, i);
+          const t = a[i]; a[i] = a[j]; a[j] = t;
+        }
+        return a;
+      }
+    };
+  }
+
+  // =========================================================================
+  // 2. Luau Lexer
+  // =========================================================================
+  const KEYWORDS = new Set([
+    'and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for',
+    'function', 'if', 'in', 'local', 'nil', 'not', 'or', 'repeat',
+    'return', 'then', 'true', 'until', 'while'
+  ]);
+
+  function tokenize(src) {
+    const tokens = [];
+    let i = 0;
+    const len = src.length;
+    let line = 1;
+
+    function peek(offset = 0) { return src[i + offset] || ''; }
+    function isAlpha(c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_'; }
+    function isDigit(c) { return c >= '0' && c <= '9'; }
+    function isHex(c) { return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+
+    function readLongBracket() {
+      let eqs = 0;
+      let j = i + 1;
+      while (j < len && src[j] === '=') { eqs++; j++; }
+      if (j < len && src[j] === '[') {
+        i = j + 1;
+        if (src[i] === '\r' && src[i + 1] === '\n') { i += 2; line++; }
+        else if (src[i] === '\n' || src[i] === '\r') { i++; line++; }
+        const close = ']' + '='.repeat(eqs) + ']';
+        const start = i;
+        while (i < len) {
+          if (src.startsWith(close, i)) {
+            const content = src.slice(start, i);
+            i += close.length;
+            return content;
+          }
+          if (src[i] === '\n') line++;
+          i++;
+        }
+        throw new Error(`Unterminated long string at line ${line}`);
+      }
+      return null;
+    }
+
+    function readQuotedString(quote) {
+      i++;
+      let out = '';
+      while (i < len) {
+        const c = src[i];
+        if (c === quote) { i++; return out; }
+        if (c === '\n' || c === '\r') throw new Error(`Unterminated string at line ${line}`);
+        if (c === '\\') {
+          i++;
+          const esc = src[i];
+          if (esc === undefined) throw new Error(`Unterminated escape at line ${line}`);
+          if (esc === 'a') { out += '\x07'; i++; }
+          else if (esc === 'b') { out += '\b'; i++; }
+          else if (esc === 'f') { out += '\f'; i++; }
+          else if (esc === 'n') { out += '\n'; i++; }
+          else if (esc === 'r') { out += '\r'; i++; }
+          else if (esc === 't') { out += '\t'; i++; }
+          else if (esc === 'v') { out += '\v'; i++; }
+          else if (esc === '\\' || esc === '"' || esc === "'" || esc === '`') { out += esc; i++; }
+          else if (esc === '\n') { out += '\n'; line++; i++; }
+          else if (esc === '\r') { out += '\n'; line++; i += (src[i + 1] === '\n' ? 2 : 1); }
+          else if (esc === 'z') {
+            i++;
+            while (i < len && /\s/.test(src[i])) { if (src[i] === '\n') line++; i++; }
+          } else if (esc === 'x') {
+            const hex = src.slice(i + 1, i + 3);
+            if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new Error(`Invalid hex escape at line ${line}`);
+            out += String.fromCharCode(parseInt(hex, 16));
+            i += 3;
+          } else if (esc === 'u') {
+            if (src[i + 1] === '{') {
+              const end = src.indexOf('}', i + 2);
+              const cp = parseInt(src.slice(i + 2, end), 16);
+              out += String.fromCodePoint(cp);
+              i = end + 1;
+            } else { out += 'u'; i++; }
+          } else if (isDigit(esc)) {
+            let digits = esc;
+            i++;
+            if (isDigit(src[i])) { digits += src[i++]; }
+            if (isDigit(src[i])) { digits += src[i++]; }
+            out += String.fromCharCode(parseInt(digits, 10) & 0xFF);
+          } else {
+            out += esc; i++;
+          }
+        } else {
+          out += c;
+          i++;
+        }
+      }
+      throw new Error(`Unterminated string at line ${line}`);
+    }
+
+    function readInterpolatedString() {
+      i++;
+      const parts = [];
+      let buf = '';
+      while (i < len) {
+        const c = src[i];
+        if (c === '`') {
+          i++;
+          parts.push({ type: 'str', value: buf });
+          return { type: 'INTERP', parts, line };
+        }
+        if (c === '\\') {
+          i++;
+          const esc = src[i];
+          if (esc === 'a') { buf += '\x07'; i++; }
+          else if (esc === 'b') { buf += '\b'; i++; }
+          else if (esc === 'f') { buf += '\f'; i++; }
+          else if (esc === 'n') { buf += '\n'; i++; }
+          else if (esc === 'r') { buf += '\r'; i++; }
+          else if (esc === 't') { buf += '\t'; i++; }
+          else if (esc === 'v') { buf += '\v'; i++; }
+          else if (esc === '{' || esc === '}' || esc === '`' || esc === '\\' || esc === '"' || esc === "'") { buf += esc; i++; }
+          else if (esc === 'x') {
+            const hex = src.slice(i + 1, i + 3);
+            if (/^[0-9a-fA-F]{2}$/.test(hex)) { buf += String.fromCharCode(parseInt(hex, 16)); i += 3; }
+            else { buf += 'x'; i++; }
+          } else if (esc === 'u' && src[i + 1] === '{') {
+            const end = src.indexOf('}', i + 2);
+            if (end !== -1) {
+              buf += String.fromCodePoint(parseInt(src.slice(i + 2, end), 16));
+              i = end + 1;
+            } else { buf += 'u'; i++; }
+          } else if (isDigit(esc)) {
+            let digits = esc; i++;
+            if (isDigit(src[i])) digits += src[i++];
+            if (isDigit(src[i])) digits += src[i++];
+            buf += String.fromCharCode(parseInt(digits, 10) & 0xFF);
+          } else { buf += esc || ''; i++; }
+        } else if (c === '{') {
+          parts.push({ type: 'str', value: buf });
+          buf = '';
+          i++;
+          let depth = 1;
+          const exprStart = i;
+          while (i < len && depth > 0) {
+            if (src[i] === '{') depth++;
+            else if (src[i] === '}') depth--;
+            else if (src[i] === '"' || src[i] === "'") {
+              const q = src[i]; i++;
+              while (i < len && src[i] !== q) { if (src[i] === '\\') i++; i++; }
+            }
+            if (depth > 0) i++;
+          }
+          const exprSrc = src.slice(exprStart, i);
+          i++;
+          parts.push({ type: 'expr', tokens: tokenize(exprSrc) });
+        } else {
+          if (c === '\n') line++;
+          buf += c;
+          i++;
+        }
+      }
+      throw new Error(`Unterminated interpolated string at line ${line}`);
+    }
+
+    while (i < len) {
+      const c = src[i];
+      if (c === ' ' || c === '\t' || c === '\v' || c === '\f' || c === '\r') { i++; continue; }
+      if (c === '\n') { line++; i++; continue; }
+
+      if (c === '-' && peek(1) === '-') {
+        i += 2;
+        if (src[i] === '[') {
+          const longComment = readLongBracket();
+          if (longComment !== null) continue;
+        }
+        while (i < len && src[i] !== '\n') i++;
+        continue;
+      }
+
+      if (c === '[' && (peek(1) === '[' || peek(1) === '=')) {
+        const saved = i;
+        const ls = readLongBracket();
+        if (ls !== null) {
+          tokens.push({ type: 'STRING', value: ls, line });
+          continue;
+        }
+        i = saved;
+      }
+
+      if (c === '"' || c === "'") {
+        tokens.push({ type: 'STRING', value: readQuotedString(c), line });
+        continue;
+      }
+
+      if (c === '`') {
+        tokens.push(readInterpolatedString());
+        continue;
+      }
+
+      if (isDigit(c) || (c === '.' && isDigit(peek(1)))) {
+        let numStr = '';
+        if (c === '0' && (peek(1) === 'x' || peek(1) === 'X')) {
+          numStr += src[i++] + src[i++];
+          while (i < len && (isHex(src[i]) || src[i] === '_')) {
+            if (src[i] !== '_') numStr += src[i];
+            i++;
+          }
+          tokens.push({ type: 'NUMBER', value: parseInt(numStr, 16), line });
+          continue;
+        }
+        if (c === '0' && (peek(1) === 'b' || peek(1) === 'B')) {
+          i += 2;
+          let binStr = '';
+          while (i < len && (src[i] === '0' || src[i] === '1' || src[i] === '_')) {
+            if (src[i] !== '_') binStr += src[i];
+            i++;
+          }
+          tokens.push({ type: 'NUMBER', value: parseInt(binStr, 2), line });
+          continue;
+        }
+        while (i < len && (isDigit(src[i]) || src[i] === '_')) {
+          if (src[i] !== '_') numStr += src[i];
+          i++;
+        }
+        if (src[i] === '.' && src[i + 1] !== '.') {
+          numStr += src[i++];
+          while (i < len && (isDigit(src[i]) || src[i] === '_')) {
+            if (src[i] !== '_') numStr += src[i];
+            i++;
+          }
+        }
+        if (src[i] === 'e' || src[i] === 'E') {
+          numStr += src[i++];
+          if (src[i] === '+' || src[i] === '-') numStr += src[i++];
+          while (i < len && (isDigit(src[i]) || src[i] === '_')) {
+            if (src[i] !== '_') numStr += src[i];
+            i++;
+          }
+        }
+        tokens.push({ type: 'NUMBER', value: parseFloat(numStr), line });
+        continue;
+      }
+
+      if (isAlpha(c)) {
+        let id = '';
+        while (i < len && (isAlpha(src[i]) || isDigit(src[i]))) id += src[i++];
+        if (KEYWORDS.has(id)) {
+          tokens.push({ type: 'KW', value: id, line });
+        } else {
+          tokens.push({ type: 'IDENT', value: id, line });
+        }
+        continue;
+      }
+
+      const two = src.slice(i, i + 2);
+      const three = src.slice(i, i + 3);
+      if (three === '...' || three === '..=' || three === '//=') {
+        tokens.push({ type: 'SYM', value: three, line });
+        i += 3; continue;
+      }
+      if (['==', '~=', '<=', '>=', '..', '//', '::', '->', '+=', '-=', '*=', '/=', '%=' , '^='].includes(two)) {
+        tokens.push({ type: 'SYM', value: two, line });
+        i += 2; continue;
+      }
+
+      tokens.push({ type: 'SYM', value: c, line });
+      i++;
+    }
+    tokens.push({ type: 'EOF', value: '', line });
+    return tokens;
+  }
+
+  // =========================================================================
+  // 3. Luau Parser
+  // =========================================================================
+  function parse(tokens) {
+    let pos = 0;
+    function cur() { return tokens[pos] || { type: 'EOF', value: '', line: 0 }; }
+    function peek(n = 1) { return tokens[pos + n] || { type: 'EOF', value: '', line: 0 }; }
+    function match(type, val) {
+      const t = cur();
+      if (t.type === type && (val === undefined || t.value === val)) { pos++; return t; }
+      return null;
+    }
+    function check(type, val) {
+      const t = cur();
+      return t.type === type && (val === undefined || t.value === val);
+    }
+    function expect(type, val) {
+      const t = match(type, val);
+      if (!t) throw new Error(`Expected ${val || type}, got '${cur().value}' (${cur().type}) at line ${cur().line}`);
+      return t;
+    }
+
+    function skipTypeAnnotation() {
+      let angle = 0, paren = 0, brace = 0, bracket = 0;
+      while (cur().type !== 'EOF') {
+        const v = cur().value;
+        const ty = cur().type;
+        if (v === '<') angle++;
+        else if (v === '>') { if (angle > 0) angle--; else break; }
+        else if (v === '(') paren++;
+        else if (v === ')') { if (paren > 0) paren--; else break; }
+        else if (v === '{') brace++;
+        else if (v === '}') { if (brace > 0) brace--; else break; }
+        else if (v === '[') bracket++;
+        else if (v === ']') { if (bracket > 0) bracket--; else break; }
+        else if (angle === 0 && paren === 0 && brace === 0 && bracket === 0) {
+          if (v === ',' || v === '=' || v === ';' || v === 'in' || v === 'do' || v === 'then' || v === 'end' || v === 'else' || v === 'elseif' || v === 'until') {
+            break;
+          }
+          const prev = tokens[pos - 1];
+          const isConnector = prev && (prev.value === '=' || prev.value === ':' || prev.value === '->' || prev.value === '|' || prev.value === '&' || prev.value === '.' || prev.value === '::' || prev.value === '...');
+          if (!isConnector && ty === 'KW') break;
+          if (!isConnector && (ty === 'IDENT' || ty === 'KW') && v !== '|' && v !== '&' && v !== '->' && v !== '.' && v !== '::' && v !== '?') {
+            break;
+          }
+        }
+        pos++;
+      }
+    }
+
+    function skipGenericParams() {
+      if (check('SYM', '<')) {
+        let d = 0;
+        do {
+          if (cur().value === '<') d++;
+          else if (cur().value === '>') d--;
+          pos++;
+        } while (d > 0 && cur().type !== 'EOF');
+      }
+    }
+
+    function parseChunk() {
+      const body = parseBlock(['EOF']);
+      return { type: 'Chunk', body };
+    }
+
+    function parseBlock(stopWords) {
+      const stmts = [];
+      while (cur().type !== 'EOF') {
+        if (cur().type === 'KW' && stopWords.includes(cur().value)) break;
+        if (match('SYM', ';')) continue;
+        const s = parseStatement();
+        if (s) stmts.push(s);
+        if (s && (s.type === 'ReturnStmt' || s.type === 'BreakStmt' || s.type === 'ContinueStmt')) {
+          match('SYM', ';');
+          break;
+        }
+      }
+      return stmts;
+    }
+
+    function parseStatement() {
+      while (check('SYM', '@') && peek().type === 'IDENT') {
+        pos += 2;
+      }
+      const t = cur();
+      if (t.type === 'IDENT' && t.value === 'export' && peek().type === 'IDENT' && peek().value === 'type') {
+        pos += 2;
+        skipTypeDeclaration();
+        return null;
+      }
+      if (t.type === 'IDENT' && t.value === 'type' && peek().type === 'IDENT') {
+        pos += 1;
+        skipTypeDeclaration();
+        return null;
+      }
+      if (t.type === 'IDENT' && t.value === 'continue') {
+        const nv = peek().value;
+        if (!['=', '(', '.', ':', '[', '+=', '-=', '*=', '/=', '%=', '^=', '..=', '//='].includes(nv)) {
+          pos++;
+          return { type: 'ContinueStmt', line: t.line };
+        }
+      }
+
+      if (match('KW', 'local')) {
+        if (match('KW', 'function')) {
+          const name = expect('IDENT').value;
+          skipGenericParams();
+          const func = parseFuncBody(false);
+          return { type: 'LocalFuncStmt', name, func, line: t.line };
+        }
+        const names = [];
+        do {
+          const n = expect('IDENT').value;
+          if (match('SYM', ':')) skipTypeAnnotation();
+          names.push(n);
+        } while (match('SYM', ','));
+        let init = [];
+        if (match('SYM', '=')) init = parseExprList();
+        return { type: 'LocalStmt', names, init, line: t.line };
+      }
+
+      if (match('KW', 'function')) {
+        const base = { type: 'Ident', name: expect('IDENT').value };
+        let target = base;
+        let isMethod = false;
+        while (match('SYM', '.')) {
+          target = { type: 'MemberExpr', object: target, prop: expect('IDENT').value };
+        }
+        if (match('SYM', ':')) {
+          target = { type: 'MemberExpr', object: target, prop: expect('IDENT').value };
+          isMethod = true;
+        }
+        skipGenericParams();
+        const func = parseFuncBody(isMethod);
+        return { type: 'AssignStmt', targets: [target], values: [func], line: t.line };
+      }
+
+      if (match('KW', 'do')) {
+        const body = parseBlock(['end']);
+        expect('KW', 'end');
+        return { type: 'DoStmt', body, line: t.line };
+      }
+
+      if (match('KW', 'while')) {
+        const cond = parseExpr();
+        expect('KW', 'do');
+        const body = parseBlock(['end']);
+        expect('KW', 'end');
+        return { type: 'WhileStmt', cond, body, line: t.line };
+      }
+
+      if (match('KW', 'repeat')) {
+        const body = parseBlock(['until']);
+        expect('KW', 'until');
+        const cond = parseExpr();
+        return { type: 'RepeatStmt', body, cond, line: t.line };
+      }
+
+      if (match('KW', 'if')) {
+        const clauses = [];
+        const cond = parseExpr();
+        expect('KW', 'then');
+        clauses.push({ cond, body: parseBlock(['elseif', 'else', 'end']) });
+        while (match('KW', 'elseif')) {
+          const c = parseExpr();
+          expect('KW', 'then');
+          clauses.push({ cond: c, body: parseBlock(['elseif', 'else', 'end']) });
+        }
+        let elseBody = null;
+        if (match('KW', 'else')) {
+          elseBody = parseBlock(['end']);
+        }
+        expect('KW', 'end');
+        return { type: 'IfStmt', clauses, elseBody, line: t.line };
+      }
+
+      if (match('KW', 'for')) {
+        const first = expect('IDENT').value;
+        if (match('SYM', ':')) skipTypeAnnotation();
+        if (match('SYM', '=')) {
+          const start = parseExpr();
+          expect('SYM', ',');
+          const limit = parseExpr();
+          const step = match('SYM', ',') ? parseExpr() : { type: 'Number', value: 1 };
+          expect('KW', 'do');
+          const body = parseBlock(['end']);
+          expect('KW', 'end');
+          return { type: 'NumericForStmt', varName: first, start, limit, step, body, line: t.line };
+        } else {
+          const vars = [first];
+          while (match('SYM', ',')) {
+            const v = expect('IDENT').value;
+            if (match('SYM', ':')) skipTypeAnnotation();
+            vars.push(v);
+          }
+          expect('KW', 'in');
+          const iters = parseExprList();
+          expect('KW', 'do');
+          const body = parseBlock(['end']);
+          expect('KW', 'end');
+          return { type: 'GenericForStmt', vars, iters, body, line: t.line };
+        }
+      }
+
+      if (match('KW', 'return')) {
+        let values = [];
+        if (!check('EOF') && !check('SYM', ';') && !(cur().type === 'KW' && ['end', 'else', 'elseif', 'until'].includes(cur().value))) {
+          values = parseExprList();
+        }
+        return { type: 'ReturnStmt', values, line: t.line };
+      }
+
+      if (match('KW', 'break')) {
+        return { type: 'BreakStmt', line: t.line };
+      }
+
+      const expr = parsePrimaryExpr();
+      const compoundOps = {
+        '+=': '+', '-=': '-', '*=': '*', '/=': '/',
+        '//=': '//', '%=': '%', '^=': '^', '..=': '..'
+      };
+      if (cur().type === 'SYM' && compoundOps[cur().value]) {
+        const op = compoundOps[cur().value];
+        pos++;
+        const rhs = parseExpr();
+        return { type: 'CompoundAssignStmt', target: expr, op, value: rhs, line: t.line };
+      }
+      if (check('SYM', '=') || check('SYM', ',')) {
+        const targets = [expr];
+        while (match('SYM', ',')) targets.push(parsePrimaryExpr());
+        expect('SYM', '=');
+        const values = parseExprList();
+        return { type: 'AssignStmt', targets, values, line: t.line };
+      }
+      if (expr.type !== 'CallExpr' && expr.type !== 'MethodCallExpr') {
+        throw new Error(`Unexpected expression statement at line ${t.line}`);
+      }
+      return { type: 'ExprStmt', expr, line: t.line };
+    }
+
+    function skipTypeDeclaration() {
+      expect('IDENT');
+      skipGenericParams();
+      expect('SYM', '=');
+      skipTypeAnnotation();
+    }
+
+    function parseFuncBody(isMethod) {
+      expect('SYM', '(');
+      const params = [];
+      let isVararg = false;
+      if (isMethod) params.push('self');
+      if (!check('SYM', ')')) {
+        do {
+          if (match('SYM', '...')) {
+            isVararg = true;
+            if (match('SYM', ':')) skipTypeAnnotation();
+            break;
+          }
+          const p = expect('IDENT').value;
+          if (match('SYM', ':')) skipTypeAnnotation();
+          params.push(p);
+        } while (match('SYM', ','));
+      }
+      expect('SYM', ')');
+      if (match('SYM', ':')) skipTypeAnnotation();
+      const body = parseBlock(['end']);
+      expect('KW', 'end');
+      return { type: 'FunctionExpr', params, isVararg, body };
+    }
+
+    function parseExprList() {
+      const list = [parseExpr()];
+      while (match('SYM', ',')) list.push(parseExpr());
+      return list;
+    }
+
+    const BIN_PREC = {
+      'or': [1, 1],
+      'and': [2, 2],
+      '<': [3, 3], '>': [3, 3], '<=': [3, 3], '>=': [3, 3], '~=': [3, 3], '==': [3, 3],
+      '..': [4, 3],
+      '+': [5, 5], '-': [5, 5],
+      '*': [6, 6], '/': [6, 6], '//': [6, 6], '%': [6, 6],
+      '^': [8, 7]
+    };
+
+    function parseExpr(minPrec = 0) {
+      let left = parseUnary();
+      while (true) {
+        if (match('SYM', '::')) {
+          skipTypeAnnotation();
+          continue;
+        }
+        const op = cur().value;
+        const p = BIN_PREC[op];
+        if (!p || p[0] < minPrec) break;
+        pos++;
+        const right = parseExpr(p[1] + 1);
+        left = { type: 'BinExpr', op, left, right };
+      }
+      return left;
+    }
+
+    function parseUnary() {
+      if (match('KW', 'not')) return { type: 'UnaryExpr', op: 'not', arg: parseUnary() };
+      if (match('SYM', '-')) return { type: 'UnaryExpr', op: '-', arg: parseUnary() };
+      if (match('SYM', '#')) return { type: 'UnaryExpr', op: '#', arg: parseUnary() };
+      return parsePrimaryExpr();
+    }
+
+    function parsePrimaryExpr() {
+      let expr = parseAtom();
+      while (true) {
+        if (match('SYM', '.')) {
+          expr = { type: 'MemberExpr', object: expr, prop: expect('IDENT').value };
+        } else if (match('SYM', '[')) {
+          const index = parseExpr();
+          expect('SYM', ']');
+          expr = { type: 'IndexExpr', object: expr, index };
+        } else if (match('SYM', ':')) {
+          const method = expect('IDENT').value;
+          const args = parseCallArgs();
+          expr = { type: 'MethodCallExpr', object: expr, method, args };
+        } else if (check('SYM', '(') || check('SYM', '{') || check('STRING')) {
+          const args = parseCallArgs();
+          expr = { type: 'CallExpr', callee: expr, args };
+        } else {
+          break;
+        }
+      }
+      return expr;
+    }
+
+    function parseCallArgs() {
+      if (match('SYM', '(')) {
+        const args = check('SYM', ')') ? [] : parseExprList();
+        expect('SYM', ')');
+        return args;
+      }
+      if (check('SYM', '{')) return [parseTableExpr()];
+      if (check('STRING')) return [{ type: 'String', value: match('STRING').value }];
+      throw new Error(`Expected call arguments at line ${cur().line}`);
+    }
+
+    function parseAtom() {
+      const t = cur();
+      if (match('KW', 'nil')) return { type: 'Nil' };
+      if (match('KW', 'true')) return { type: 'Bool', value: true };
+      if (match('KW', 'false')) return { type: 'Bool', value: false };
+      if (match('NUMBER')) return { type: 'Number', value: t.value };
+      if (match('STRING')) return { type: 'String', value: t.value };
+      if (match('INTERP')) {
+        const parts = t.parts;
+        if (parts.length === 0) return { type: 'String', value: '' };
+        let acc = null;
+        for (const p of parts) {
+          let node;
+          if (p.type === 'str') {
+            if (p.value === '' && parts.length > 1) continue;
+            node = { type: 'String', value: p.value };
+          } else {
+            node = {
+              type: 'CallExpr',
+              callee: { type: 'Ident', name: 'tostring' },
+              args: [parseSingleExprTokens(p.tokens)]
+            };
+          }
+          acc = acc ? { type: 'BinExpr', op: '..', left: acc, right: node } : node;
+        }
+        return acc || { type: 'String', value: '' };
+      }
+      if (match('SYM', '...')) return { type: 'Vararg' };
+      if (match('KW', 'function')) {
+        skipGenericParams();
+        return parseFuncBody(false);
+      }
+      if (match('KW', 'if')) {
+        const cond = parseExpr();
+        expect('KW', 'then');
+        const thenExpr = parseExpr();
+        const elseifs = [];
+        while (match('KW', 'elseif')) {
+          const c = parseExpr();
+          expect('KW', 'then');
+          const e = parseExpr();
+          elseifs.push({ cond: c, expr: e });
+        }
+        expect('KW', 'else');
+        const elseExpr = parseExpr();
+        return { type: 'IfExpr', cond, thenExpr, elseifs, elseExpr };
+      }
+      if (check('SYM', '{')) return parseTableExpr();
+      if (match('SYM', '(')) {
+        const e = parseExpr();
+        expect('SYM', ')');
+        return { type: 'ParenExpr', expr: e };
+      }
+      if (match('IDENT')) return { type: 'Ident', name: t.value };
+      throw new Error(`Unexpected token '${t.value}' (${t.type}) at line ${t.line}`);
+    }
+
+    function parseTableExpr() {
+      expect('SYM', '{');
+      const fields = [];
+      while (!check('SYM', '}')) {
+        if (match('SYM', '[')) {
+          const key = parseExpr();
+          expect('SYM', ']');
+          expect('SYM', '=');
+          const val = parseExpr();
+          fields.push({ kind: 'index', key, val });
+        } else if (check('IDENT') && peek().value === '=') {
+          const key = { type: 'String', value: match('IDENT').value };
+          expect('SYM', '=');
+          const val = parseExpr();
+          fields.push({ kind: 'index', key, val });
+        } else {
+          fields.push({ kind: 'array', val: parseExpr() });
+        }
+        if (!match('SYM', ',') && !match('SYM', ';')) break;
+      }
+      expect('SYM', '}');
+      return { type: 'TableExpr', fields };
+    }
+
+    return parseChunk();
+  }
+
+  function parseSingleExprTokens(tokens) {
+    const wrapped = [{ type: 'KW', value: 'return', line: 1 }, ...tokens];
+    const chunk = parse(wrapped);
+    return chunk.body[0].values[0];
+  }
+
+  // =========================================================================
+  // 4. Bytecode Compiler
+  // =========================================================================
+  const REAL_OPS = [
+    'LOADK', 'LOADNIL', 'LOADBOOL', 'MOVE',
+    'GETGLOBAL', 'SETGLOBAL', 'GETUPVAL', 'SETUPVAL', 'CLOSE',
+    'NEWTABLE', 'GETTABLE', 'SETTABLE', 'SETLIST', 'SELF',
+    'ADD', 'SUB', 'MUL', 'DIV', 'IDIV', 'MOD', 'POW', 'CONCAT',
+    'UNM', 'NOT', 'LEN',
+    'JMP', 'EQ', 'LT', 'LE', 'TEST',
+    'CALL', 'CALL_1', 'CALL_2', 'CALL_3', 'RETURN', 'CLOSURE', 'VARARG',
+    'FORPREP', 'FORLOOP', 'TFORLOOP',
+    'SUPER_GETG_LOADK', 'SUPER_LOADK_RET'
+  ];
+
+  const FAKE_OPS = Array.from({ length: 32 }, (_, i) => 'FAKE' + i);
+
+  function compileChunk(ast, rng, opts) {
+    function compileProto(params, isVararg, body) {
+      const proto = {
+        params: params.length,
+        isVararg: isVararg ? 1 : 0,
+        maxStack: 2,
+        consts: [],
+        constMap: new Map(),
+        code: [],
+        protos: [],
+        upvals: []
+      };
+
+      const scopes = [new Map()];
+      let regTop = 0;
+      const loopStack = [];
+
+      function allocReg(n = 1) {
+        const r = regTop;
+        regTop += n;
+        if (regTop > proto.maxStack) proto.maxStack = regTop;
+        return r;
+      }
+
+      function freeTo(r) {
+        regTop = r;
+      }
+
+      function addConst(val) {
+        const key = (typeof val) + ':' + String(val);
+        if (proto.constMap.has(key)) return proto.constMap.get(key);
+        if (opts && opts.junkInjection && rng && rng.nextInt(0, 2) === 0) {
+          const decoys = [
+            '_G', 'getfenv', 'setfenv', 'debug', 'traceback', 'xpcall',
+            'loadstring', 'HttpService', 'ReplicatedStorage', '__index',
+            '__newindex', 'Workspace', 'Players', 'RunService', 'Heartbeat'
+          ];
+          proto.consts.push(decoys[rng.nextInt(0, decoys.length - 1)] + '_' + rng.nextInt(10, 999));
+        }
+        const idx = proto.consts.length;
+        proto.consts.push(val);
+        proto.constMap.set(key, idx);
+        return idx;
+      }
+
+      function emit(op, a = 0, b = 0, c = 0) {
+        proto.code.push({ op, a, b, c });
+        return proto.code.length - 1;
+      }
+
+      function patchJmp(pc, target) {
+        proto.code[pc].b = target - (pc + 1);
+      }
+
+      function resolveLocal(name) {
+        for (let i = scopes.length - 1; i >= 0; i--) {
+          if (scopes[i].has(name)) return scopes[i].get(name);
+        }
+        return -1;
+      }
+
+      for (const p of params) {
+        const r = allocReg();
+        scopes[0].set(p, r);
+      }
+
+      const parentCtx = compileProto.parentCtx;
+      const ctx = { proto, resolveLocal };
+
+      function getOrAddUpval(name, pCtx) {
+        for (let i = 0; i < proto.upvals.length; i++) {
+          if (proto.upvals[i].name === name) return i;
+        }
+        if (!pCtx) return -1;
+        const localReg = pCtx.resolveLocal(name);
+        if (localReg !== -1) {
+          const idx = proto.upvals.length;
+          proto.upvals.push({ isLocal: 1, index: localReg, name });
+          return idx;
+        }
+        const parentUp = pCtx.getOrAddUpval(name);
+        if (parentUp !== -1) {
+          const idx = proto.upvals.length;
+          proto.upvals.push({ isLocal: 0, index: parentUp, name });
+          return idx;
+        }
+        return -1;
+      }
+      ctx.getOrAddUpval = (name) => getOrAddUpval(name, parentCtx);
+
+      function isMultiReturn(expr) {
+        return expr && (expr.type === 'CallExpr' || expr.type === 'MethodCallExpr' || expr.type === 'Vararg');
+      }
+
+      function compileExpr(node, targetReg, wantMulti = false) {
+        const r = targetReg !== undefined ? targetReg : allocReg();
+        switch (node.type) {
+          case 'Nil':
+            emit('LOADNIL', r, r, 0);
+            return { reg: r, multi: false };
+          case 'Bool':
+            emit('LOADBOOL', r, node.value ? 1 : 0, 0);
+            return { reg: r, multi: false };
+          case 'Number':
+          case 'String': {
+            const k = addConst(node.value);
+            emit('LOADK', r, k, 0);
+            return { reg: r, multi: false };
+          }
+          case 'ParenExpr':
+            return compileExpr(node.expr, r, false);
+          case 'Vararg':
+            emit('VARARG', r, wantMulti ? 0 : 2, 0);
+            return { reg: r, multi: wantMulti };
+          case 'Ident': {
+            const loc = resolveLocal(node.name);
+            if (loc !== -1) {
+              if (loc !== r) emit('MOVE', r, loc, 0);
+            } else {
+              const up = ctx.getOrAddUpval(node.name);
+              if (up !== -1) {
+                emit('GETUPVAL', r, up, 0);
+              } else {
+                const k = addConst(node.name);
+                emit('GETGLOBAL', r, k, 0);
+              }
+            }
+            return { reg: r, multi: false };
+          }
+          case 'MemberExpr': {
+            const objReg = allocReg();
+            compileExpr(node.object, objReg, false);
+            const kReg = allocReg();
+            emit('LOADK', kReg, addConst(node.prop), 0);
+            emit('GETTABLE', r, objReg, kReg);
+            freeTo(Math.max(r + 1, objReg));
+            return { reg: r, multi: false };
+          }
+          case 'IndexExpr': {
+            const objReg = allocReg();
+            compileExpr(node.object, objReg, false);
+            const keyReg = allocReg();
+            compileExpr(node.index, keyReg, false);
+            emit('GETTABLE', r, objReg, keyReg);
+            freeTo(Math.max(r + 1, objReg));
+            return { reg: r, multi: false };
+          }
+          case 'UnaryExpr': {
+            const argReg = allocReg();
+            compileExpr(node.arg, argReg, false);
+            const op = node.op === '-' ? 'UNM' : (node.op === 'not' ? 'NOT' : 'LEN');
+            emit(op, r, argReg, 0);
+            freeTo(Math.max(r + 1, argReg));
+            return { reg: r, multi: false };
+          }
+          case 'BinExpr': {
+            if (node.op === 'and' || node.op === 'or') {
+              compileExpr(node.left, r, false);
+              emit('TEST', r, 0, node.op === 'and' ? 0 : 1);
+              const jmp = emit('JMP', 0, 0, 0);
+              compileExpr(node.right, r, false);
+              patchJmp(jmp, proto.code.length);
+              return { reg: r, multi: false };
+            }
+            if (node.op === '..') {
+              const r1 = allocReg();
+              compileExpr(node.left, r1, false);
+              const r2 = allocReg();
+              compileExpr(node.right, r2, false);
+              emit('CONCAT', r, r1, r2);
+              freeTo(Math.max(r + 1, r1));
+              return { reg: r, multi: false };
+            }
+            const r1 = allocReg();
+            compileExpr(node.left, r1, false);
+            const r2 = allocReg();
+            compileExpr(node.right, r2, false);
+            const arithMap = {
+              '+': 'ADD', '-': 'SUB', '*': 'MUL', '/': 'DIV',
+              '//': 'IDIV', '%': 'MOD', '^': 'POW'
+            };
+            if (arithMap[node.op]) {
+              emit(arithMap[node.op], r, r1, r2);
+            } else {
+              let cmpOp = 'EQ', invert = 0;
+              if (node.op === '==') { cmpOp = 'EQ'; invert = 1; }
+              else if (node.op === '~=') { cmpOp = 'EQ'; invert = 0; }
+              else if (node.op === '<') { cmpOp = 'LT'; invert = 1; }
+              else if (node.op === '>=') { cmpOp = 'LT'; invert = 0; }
+              else if (node.op === '<=') { cmpOp = 'LE'; invert = 1; }
+              else if (node.op === '>') { cmpOp = 'LE'; invert = 0; }
+              emit(cmpOp, invert, r1, r2);
+              emit('JMP', 0, 1, 0);
+              emit('LOADBOOL', r, 0, 1);
+              emit('LOADBOOL', r, 1, 0);
+            }
+            freeTo(Math.max(r + 1, r1));
+            return { reg: r, multi: false };
+          }
+          case 'IfExpr': {
+            const cReg = allocReg();
+            compileExpr(node.cond, cReg, false);
+            emit('TEST', cReg, 0, 0);
+            freeTo(cReg);
+            const jFalse = emit('JMP', 0, 0, 0);
+            compileExpr(node.thenExpr, r, false);
+            const jEnds = [emit('JMP', 0, 0, 0)];
+            patchJmp(jFalse, proto.code.length);
+            for (const ei of node.elseifs) {
+              const ecReg = allocReg();
+              compileExpr(ei.cond, ecReg, false);
+              emit('TEST', ecReg, 0, 0);
+              freeTo(ecReg);
+              const jf = emit('JMP', 0, 0, 0);
+              compileExpr(ei.expr, r, false);
+              jEnds.push(emit('JMP', 0, 0, 0));
+              patchJmp(jf, proto.code.length);
+            }
+            compileExpr(node.elseExpr, r, false);
+            for (const je of jEnds) patchJmp(je, proto.code.length);
+            return { reg: r, multi: false };
+          }
+          case 'TableExpr': {
+            emit('NEWTABLE', r, 0, 0);
+            const arrayNodes = [];
+            for (const f of node.fields) {
+              if (f.kind === 'array') {
+                arrayNodes.push(f.val);
+              } else {
+                const kReg = allocReg();
+                compileExpr(f.key, kReg, false);
+                const vReg = allocReg();
+                compileExpr(f.val, vReg, false);
+                emit('SETTABLE', r, kReg, vReg);
+                freeTo(kReg);
+              }
+            }
+            if (arrayNodes.length > 0) {
+              let offset = 0;
+              for (let idx = 0; idx < arrayNodes.length; idx += 32) {
+                const chunk = arrayNodes.slice(idx, idx + 32);
+                const savedTop = regTop;
+                regTop = r + 1;
+                for (let j = 0; j < chunk.length; j++) {
+                  const isLast = (idx + j === arrayNodes.length - 1);
+                  const argR = allocReg();
+                  if (isLast && isMultiReturn(chunk[j])) {
+                    compileExpr(chunk[j], argR, true);
+                    emit('SETLIST', r, 0, offset);
+                    offset += chunk.length;
+                    regTop = Math.max(savedTop, r + 1);
+                    break;
+                  } else {
+                    compileExpr(chunk[j], argR, false);
+                  }
+                  if (j === chunk.length - 1) {
+                    emit('SETLIST', r, chunk.length, offset);
+                    offset += chunk.length;
+                    regTop = Math.max(savedTop, r + 1);
+                  }
+                }
+              }
+            }
+            return { reg: r, multi: false };
+          }
+          case 'FunctionExpr': {
+            const prevParent = compileProto.parentCtx;
+            compileProto.parentCtx = ctx;
+            const child = compileProto(node.params, node.isVararg, node.body);
+            compileProto.parentCtx = prevParent;
+            const pIdx = proto.protos.length;
+            proto.protos.push(child);
+            emit('CLOSURE', r, pIdx, 0);
+            return { reg: r, multi: false };
+          }
+          case 'CallExpr':
+          case 'MethodCallExpr': {
+            const base = r;
+            regTop = base + 1;
+            if (node.type === 'MethodCallExpr') {
+              const objReg = allocReg();
+              compileExpr(node.object, objReg, false);
+              const kReg = allocReg();
+              emit('LOADK', kReg, addConst(node.method), 0);
+              emit('SELF', base, objReg, kReg);
+              freeTo(base + 2);
+            } else {
+              compileExpr(node.callee, base, false);
+              regTop = base + 1;
+            }
+            let lastMulti = false;
+            for (let i = 0; i < node.args.length; i++) {
+              const argR = allocReg();
+              const isLast = (i === node.args.length - 1);
+              if (isLast && isMultiReturn(node.args[i])) {
+                compileExpr(node.args[i], argR, true);
+                lastMulti = true;
+              } else {
+                compileExpr(node.args[i], argR, false);
+              }
+            }
+            const bArg = lastMulti ? 0 : (regTop - base);
+            const cArg = wantMulti ? 0 : 2;
+            emit('CALL', base, bArg, cArg);
+            freeTo(base + 1);
+            return { reg: base, multi: wantMulti };
+          }
+          default:
+            throw new Error(`Unsupported expr node: ${node.type}`);
+        }
+      }
+
+      function compileAssignTarget(target, valReg) {
+        if (target.type === 'Ident') {
+          const loc = resolveLocal(target.name);
+          if (loc !== -1) {
+            if (loc !== valReg) emit('MOVE', loc, valReg, 0);
+          } else {
+            const up = ctx.getOrAddUpval(target.name);
+            if (up !== -1) {
+              emit('SETUPVAL', valReg, up, 0);
+            } else {
+              emit('SETGLOBAL', valReg, addConst(target.name), 0);
+            }
+          }
+        } else if (target.type === 'MemberExpr') {
+          const objReg = allocReg();
+          compileExpr(target.object, objReg, false);
+          const kReg = allocReg();
+          emit('LOADK', kReg, addConst(target.prop), 0);
+          emit('SETTABLE', objReg, kReg, valReg);
+          freeTo(objReg);
+        } else if (target.type === 'IndexExpr') {
+          const objReg = allocReg();
+          compileExpr(target.object, objReg, false);
+          const kReg = allocReg();
+          compileExpr(target.index, kReg, false);
+          emit('SETTABLE', objReg, kReg, valReg);
+          freeTo(objReg);
+        } else {
+          throw new Error(`Invalid assignment target: ${target.type}`);
+        }
+      }
+
+      function compileBlock(stmts) {
+        const savedTop = regTop;
+        scopes.push(new Map());
+        for (const s of stmts) compileStmt(s);
+        scopes.pop();
+        if (regTop > savedTop) {
+          emit('CLOSE', savedTop, 0, 0);
+        }
+        regTop = savedTop;
+      }
+
+      function compileStmt(s) {
+        const savedTop = regTop;
+        switch (s.type) {
+          case 'DoStmt':
+            compileBlock(s.body);
+            break;
+          case 'LocalFuncStmt': {
+            const r = allocReg();
+            scopes[scopes.length - 1].set(s.name, r);
+            compileExpr(s.func, r, false);
+            break;
+          }
+          case 'LocalStmt': {
+            const n = s.names.length;
+            const base = regTop;
+            for (let i = 0; i < n; i++) allocReg();
+            if (s.init.length === 0) {
+              emit('LOADNIL', base, base + n - 1, 0);
+            } else {
+              for (let i = 0; i < s.init.length; i++) {
+                const isLast = (i === s.init.length - 1);
+                const dest = base + i;
+                if (i < n) {
+                  if (isLast && i < n - 1 && isMultiReturn(s.init[i])) {
+                    compileExpr(s.init[i], dest, true);
+                    const lastInstr = proto.code[proto.code.length - 1];
+                    if (lastInstr.op === 'CALL') lastInstr.c = (n - i) + 1;
+                    else if (lastInstr.op === 'VARARG') lastInstr.b = (n - i) + 1;
+                  } else {
+                    compileExpr(s.init[i], dest, false);
+                  }
+                } else {
+                  const tmp = allocReg();
+                  compileExpr(s.init[i], tmp, false);
+                  freeTo(tmp);
+                }
+              }
+              if (s.init.length < n && !isMultiReturn(s.init[s.init.length - 1])) {
+                emit('LOADNIL', base + s.init.length, base + n - 1, 0);
+              }
+            }
+            for (let i = 0; i < n; i++) {
+              scopes[scopes.length - 1].set(s.names[i], base + i);
+            }
+            regTop = base + n;
+            break;
+          }
+          case 'AssignStmt': {
+            const n = s.targets.length;
+            const valBase = regTop;
+            for (let i = 0; i < n; i++) allocReg();
+            if (s.values.length > 0) {
+              for (let i = 0; i < s.values.length; i++) {
+                const isLast = (i === s.values.length - 1);
+                if (i < n) {
+                  if (isLast && i < n - 1 && isMultiReturn(s.values[i])) {
+                    compileExpr(s.values[i], valBase + i, true);
+                    const lastInstr = proto.code[proto.code.length - 1];
+                    if (lastInstr.op === 'CALL') lastInstr.c = (n - i) + 1;
+                    else if (lastInstr.op === 'VARARG') lastInstr.b = (n - i) + 1;
+                  } else {
+                    compileExpr(s.values[i], valBase + i, false);
+                  }
+                } else {
+                  const tmp = allocReg();
+                  compileExpr(s.values[i], tmp, false);
+                  freeTo(tmp);
+                }
+              }
+              if (s.values.length < n && !isMultiReturn(s.values[s.values.length - 1])) {
+                emit('LOADNIL', valBase + s.values.length, valBase + n - 1, 0);
+              }
+            }
+            regTop = valBase + n;
+            for (let i = n - 1; i >= 0; i--) {
+              compileAssignTarget(s.targets[i], valBase + i);
+            }
+            freeTo(savedTop);
+            break;
+          }
+          case 'CompoundAssignStmt': {
+            const map = { '+': 'ADD', '-': 'SUB', '*': 'MUL', '/': 'DIV', '//': 'IDIV', '%': 'MOD', '^': 'POW', '..': 'CONCAT' };
+            if (s.target.type === 'MemberExpr' || s.target.type === 'IndexExpr') {
+              const objReg = allocReg();
+              compileExpr(s.target.object, objReg, false);
+              regTop = objReg + 1;
+              const kReg = allocReg();
+              if (s.target.type === 'MemberExpr') {
+                emit('LOADK', kReg, addConst(s.target.prop), 0);
+              } else {
+                compileExpr(s.target.index, kReg, false);
+                regTop = kReg + 1;
+              }
+              const curValReg = allocReg();
+              emit('GETTABLE', curValReg, objReg, kReg);
+              const rhsReg = allocReg();
+              compileExpr(s.value, rhsReg, false);
+              regTop = rhsReg + 1;
+              const resReg = allocReg();
+              if (s.op === '..') emit('CONCAT', resReg, curValReg, rhsReg);
+              else emit(map[s.op], resReg, curValReg, rhsReg);
+              emit('SETTABLE', objReg, kReg, resReg);
+            } else {
+              const curValReg = allocReg();
+              compileExpr(s.target, curValReg, false);
+              regTop = curValReg + 1;
+              const rhsReg = allocReg();
+              compileExpr(s.value, rhsReg, false);
+              regTop = rhsReg + 1;
+              const resReg = allocReg();
+              if (s.op === '..') emit('CONCAT', resReg, curValReg, rhsReg);
+              else emit(map[s.op], resReg, curValReg, rhsReg);
+              compileAssignTarget(s.target, resReg);
+            }
+            freeTo(savedTop);
+            break;
+          }
+          case 'ExprStmt': {
+            const tmp = allocReg();
+            compileExpr(s.expr, tmp, false);
+            freeTo(savedTop);
+            break;
+          }
+          case 'IfStmt': {
+            const exitJmps = [];
+            for (const cl of s.clauses) {
+              const cReg = allocReg();
+              compileExpr(cl.cond, cReg, false);
+              emit('TEST', cReg, 0, 0);
+              freeTo(savedTop);
+              const jFalse = emit('JMP', 0, 0, 0);
+              compileBlock(cl.body);
+              exitJmps.push(emit('JMP', 0, 0, 0));
+              patchJmp(jFalse, proto.code.length);
+            }
+            if (s.elseBody) compileBlock(s.elseBody);
+            for (const j of exitJmps) patchJmp(j, proto.code.length);
+            break;
+          }
+          case 'WhileStmt': {
+            const loopStart = proto.code.length;
+            const loopInfo = { breakJmps: [], continueTarget: loopStart, continueJmps: [], baseReg: savedTop };
+            loopStack.push(loopInfo);
+            const cReg = allocReg();
+            compileExpr(s.cond, cReg, false);
+            emit('TEST', cReg, 0, 0);
+            freeTo(savedTop);
+            const jExit = emit('JMP', 0, 0, 0);
+            compileBlock(s.body);
+            emit('JMP', 0, loopStart - (proto.code.length + 1), 0);
+            patchJmp(jExit, proto.code.length);
+            for (const bj of loopInfo.breakJmps) patchJmp(bj, proto.code.length);
+            loopStack.pop();
+            break;
+          }
+          case 'RepeatStmt': {
+            const loopStart = proto.code.length;
+            const loopInfo = { breakJmps: [], continueTarget: null, continueJmps: [], baseReg: savedTop };
+            loopStack.push(loopInfo);
+            scopes.push(new Map());
+            for (const st of s.body) compileStmt(st);
+            const condPc = proto.code.length;
+            for (const cj of loopInfo.continueJmps) patchJmp(cj, condPc);
+            const cReg = allocReg();
+            compileExpr(s.cond, cReg, false);
+            emit('TEST', cReg, 0, 0);
+            freeTo(cReg);
+            emit('JMP', 0, loopStart - (proto.code.length + 1), 0);
+            scopes.pop();
+            if (regTop > savedTop) emit('CLOSE', savedTop, 0, 0);
+            regTop = savedTop;
+            for (const bj of loopInfo.breakJmps) patchJmp(bj, proto.code.length);
+            loopStack.pop();
+            break;
+          }
+          case 'NumericForStmt': {
+            const base = allocReg();
+            const lim = allocReg();
+            const stp = allocReg();
+            const extVar = allocReg();
+            compileExpr(s.start, base, false);
+            compileExpr(s.limit, lim, false);
+            compileExpr(s.step, stp, false);
+            const prepPc = emit('FORPREP', base, 0, 0);
+            const loopInfo = { breakJmps: [], continueTarget: null, continueJmps: [], baseReg: base + 3 };
+            loopStack.push(loopInfo);
+            scopes.push(new Map([[s.varName, extVar]]));
+            for (const st of s.body) compileStmt(st);
+            scopes.pop();
+            emit('CLOSE', base + 3, 0, 0);
+            const loopPc = proto.code.length;
+            for (const cj of loopInfo.continueJmps) patchJmp(cj, loopPc);
+            patchJmp(prepPc, loopPc);
+            emit('FORLOOP', base, (prepPc + 1) - (loopPc + 1), 0);
+            for (const bj of loopInfo.breakJmps) patchJmp(bj, proto.code.length);
+            loopStack.pop();
+            freeTo(savedTop);
+            break;
+          }
+          case 'GenericForStmt': {
+            const base = allocReg();
+            const st = allocReg();
+            const vr = allocReg();
+            for (let i = 0; i < s.iters.length; i++) {
+              if (i < 3) {
+                const isLast = (i === s.iters.length - 1);
+                if (isLast && i < 2 && isMultiReturn(s.iters[i])) {
+                  compileExpr(s.iters[i], base + i, true);
+                  const lastInstr = proto.code[proto.code.length - 1];
+                  if (lastInstr.op === 'CALL') lastInstr.c = (3 - i) + 1;
+                } else {
+                  compileExpr(s.iters[i], base + i, false);
+                }
+              }
+            }
+            if (s.iters.length < 3 && !isMultiReturn(s.iters[s.iters.length - 1])) {
+              emit('LOADNIL', base + s.iters.length, base + 2, 0);
+            }
+            regTop = base + 3;
+            const jmpToTfor = emit('JMP', 0, 0, 0);
+            const bodyStart = proto.code.length;
+            const loopInfo = { breakJmps: [], continueTarget: null, continueJmps: [], baseReg: base + 3 };
+            loopStack.push(loopInfo);
+            scopes.push(new Map());
+            for (let i = 0; i < s.vars.length; i++) {
+              const r = allocReg();
+              scopes[scopes.length - 1].set(s.vars[i], r);
+            }
+            for (const stNode of s.body) compileStmt(stNode);
+            scopes.pop();
+            emit('CLOSE', base + 3, 0, 0);
+            regTop = base + 3 + s.vars.length;
+            const tforPc = proto.code.length;
+            for (const cj of loopInfo.continueJmps) patchJmp(cj, tforPc);
+            patchJmp(jmpToTfor, tforPc);
+            emit('TFORLOOP', base, 0, s.vars.length);
+            emit('JMP', 0, bodyStart - (proto.code.length + 1), 0);
+            for (const bj of loopInfo.breakJmps) patchJmp(bj, proto.code.length);
+            loopStack.pop();
+            freeTo(savedTop);
+            break;
+          }
+          case 'BreakStmt': {
+            const li = loopStack[loopStack.length - 1];
+            if (!li) throw new Error(`'break' outside loop at line ${s.line}`);
+            emit('CLOSE', li.baseReg, 0, 0);
+            li.breakJmps.push(emit('JMP', 0, 0, 0));
+            break;
+          }
+          case 'ContinueStmt': {
+            const li = loopStack[loopStack.length - 1];
+            if (!li) throw new Error(`'continue' outside loop at line ${s.line}`);
+            emit('CLOSE', li.baseReg, 0, 0);
+            if (li.continueTarget !== null) {
+              emit('JMP', 0, li.continueTarget - (proto.code.length + 1), 0);
+            } else {
+              li.continueJmps.push(emit('JMP', 0, 0, 0));
+            }
+            break;
+          }
+          case 'ReturnStmt': {
+            if (s.values.length === 0) {
+              emit('RETURN', 0, 1, 0);
+            } else {
+              const base = regTop;
+              let lastMulti = false;
+              for (let i = 0; i < s.values.length; i++) {
+                const dest = allocReg();
+                const isLast = (i === s.values.length - 1);
+                if (isLast && isMultiReturn(s.values[i])) {
+                  compileExpr(s.values[i], dest, true);
+                  lastMulti = true;
+                } else {
+                  compileExpr(s.values[i], dest, false);
+                }
+              }
+              emit('RETURN', base, lastMulti ? 0 : (s.values.length + 1), 0);
+            }
+            freeTo(savedTop);
+            break;
+          }
+        }
+      }
+
+      for (const s of body) compileStmt(s);
+      emit('RETURN', 0, 1, 0);
+      if (rng && proto.consts.length > 1) {
+        const perm = rng.shuffle(Array.from({ length: proto.consts.length }, (_, i) => i));
+        const inv = new Array(perm.length);
+        const newConsts = new Array(perm.length);
+        for (let i = 0; i < perm.length; i++) {
+          inv[perm[i]] = i;
+          newConsts[i] = proto.consts[perm[i]];
+        }
+        proto.consts = newConsts;
+        for (const ins of proto.code) {
+          if (ins.op === 'LOADK' || ins.op === 'GETGLOBAL' || ins.op === 'SETGLOBAL') {
+            ins.b = inv[ins.b];
+          }
+        }
+      }
+      return proto;
+    }
+
+    compileProto.parentCtx = null;
+    const root = compileProto([], true, ast.body);
+
+    if (opts && opts.junkInjection && rng) {
+      const maxDecoys = Math.max(0, Math.min(6, Number(opts.decoyPrototypes !== undefined ? opts.decoyPrototypes : 3)));
+      const decoyCount = maxDecoys === 0 ? 0 : rng.nextInt(Math.min(1, maxDecoys), maxDecoys);
+      for (let d = 0; d < decoyCount; d++) {
+        root.protos.push({
+          params: rng.nextInt(1, 3),
+          isVararg: 0,
+          maxStack: 6,
+          consts: ['_ENV', 'HttpGet', 'LoadAsset', 'Kick', 'ReplicatedStorage', rng.nextInt(1000, 99999)],
+          code: [
+            { op: 'GETGLOBAL', a: 0, b: 0, c: 0 },
+            { op: 'LOADK', a: 1, b: 1, c: 0 },
+            { op: 'ADD', a: 2, b: 0, c: 1 },
+            { op: 'RETURN', a: 2, b: 2, c: 0 }
+          ],
+          protos: [],
+          upvals: []
+        });
+      }
+    }
+    return root;
+  }
+
+  // =========================================================================
+  // 5. v4 Extreme Fortress VM Emitter (3-Round S-Box + Feistel + LCG + Active Anti-Tamper)
+  // =========================================================================
+
+  // =========================================================================
+  // V9 SOVEREIGN HELPERS: Junk AST, Forensic Watermark, Multi-File Bundler
+  // =========================================================================
+  function injectJunkAst(ast, rng) {
+    if (!ast || !Array.isArray(ast.body)) return;
+    function makeOpaqueFalseIf(seedIdx) {
+      const a = rng.nextInt(17, 199);
+      const b = rng.nextInt(23, 251);
+      const lhs = {
+        type: 'BinExpr', op: '+',
+        left: { type: 'BinExpr', op: '*', left: { type: 'Number', value: a }, right: { type: 'Number', value: a } },
+        right: { type: 'Number', value: b }
+      };
+      const rhs = { type: 'Number', value: a * a + b + rng.nextInt(1, 7) };
+      const jName1 = '__v9j_' + seedIdx + '_' + rng.nextInt(10, 99);
+      const jName2 = '__v9k_' + seedIdx + '_' + rng.nextInt(10, 99);
+      const deadBody = [
+        {
+          type: 'LocalStmt',
+          names: [jName1, jName2],
+          init: [
+            { type: 'Number', value: rng.nextInt(100, 9999) },
+            { type: 'String', value: 'v9_' + rng.nextU32().toString(36) }
+          ]
+        },
+        {
+          type: 'AssignStmt',
+          targets: [{ type: 'Ident', name: jName1 }],
+          values: [{
+            type: 'BinExpr', op: '+',
+            left: { type: 'BinExpr', op: '*', left: { type: 'Ident', name: jName1 }, right: { type: 'Number', value: rng.nextInt(3, 19) } },
+            right: { type: 'Number', value: rng.nextInt(11, 97) }
+          }]
+        }
+      ];
+      return {
+        type: 'IfStmt',
+        clauses: [{ cond: { type: 'BinExpr', op: '==', left: lhs, right: rhs }, body: deadBody }],
+        elseBody: null
+      };
+    }
+    let counter = 0;
+    function walkBlock(stmts, depth) {
+      if (!Array.isArray(stmts) || depth > 4) return;
+      // Inject 1 dead branch at start of block (safe before any return)
+      if (stmts.length > 0 && stmts[0].type !== 'ReturnStmt') {
+        stmts.unshift(makeOpaqueFalseIf(++counter));
+      }
+      for (let i = 0; i < stmts.length; i++) {
+        const s = stmts[i];
+        if (!s) continue;
+        if (s.type === 'LocalFuncStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'WhileStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'NumericForStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'GenericForStmt' && s.body) walkBlock(s.body, depth + 1);
+        else if (s.type === 'IfStmt' && s.clauses) {
+          for (const cl of s.clauses) {
+            if (cl.body && cl.cond && !(cl.cond.type === 'BinExpr' && cl.cond.op === '==')) {
+              walkBlock(cl.body, depth + 1);
+            }
+          }
+          if (s.elseBody) walkBlock(s.elseBody, depth + 1);
+        }
+      }
+    }
+    walkBlock(ast.body, 0);
+  }
+
+  function encodeForensicDecoySbox(rng, forensicId) {
+    const bytes = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) bytes[i] = rng.nextInt(0, 255);
+    const cleanId = (typeof forensicId === 'string') ? forensicId.trim() : '';
+    if (cleanId.length > 0) {
+      // UTF-8 encode forensicId (max 120 bytes)
+      const utf8 = [];
+      for (let i = 0; i < cleanId.length && utf8.length < 120; i++) {
+        const c = cleanId.charCodeAt(i);
+        if (c < 0x80) utf8.push(c);
+        else if (c < 0x800) utf8.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F));
+        else utf8.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
+      }
+      const s0 = bytes[252], s1 = bytes[253], s2 = bytes[254], s3 = bytes[255];
+      let crc1 = 0x5A, crc2 = 0xA5;
+      for (let i = 0; i < utf8.length; i++) {
+        crc1 = (crc1 ^ utf8[i]) & 0xFF;
+        crc2 = ((crc2 + utf8[i] * 7 + i) & 0xFF);
+      }
+      const payload = [0xA9, 0x5C, 0x3E, utf8.length & 0xFF, ...utf8, crc1, crc2];
+      for (let i = 0; i < payload.length; i++) {
+        const k = (s0 * 31 + s1 * 17 + i * (s2 | 1) + s3) & 0xFF;
+        bytes[i] = (payload[i] ^ k) & 0xFF;
+      }
+    }
+    let hex = '';
+    for (let i = 0; i < 256; i++) hex += bytes[i].toString(16).padStart(2, '0');
+    return hex;
+  }
+
+  function extractForensicId(obfuscatedCode) {
+    if (typeof obfuscatedCode !== 'string' || obfuscatedCode.length < 512) {
+      return { found: false, forensicId: null };
+    }
+    const hexRe = /"([0-9a-fA-F]{512})"/g;
+    let m;
+    while ((m = hexRe.exec(obfuscatedCode)) !== null) {
+      const hex = m[1];
+      const bytes = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      const s0 = bytes[252], s1 = bytes[253], s2 = bytes[254], s3 = bytes[255];
+      const dec = (idx) => (bytes[idx] ^ ((s0 * 31 + s1 * 17 + idx * (s2 | 1) + s3) & 0xFF)) & 0xFF;
+      if (dec(0) === 0xA9 && dec(1) === 0x5C && dec(2) === 0x3E) {
+        const len = dec(3);
+        if (len >= 1 && len <= 120) {
+          const utf8 = [];
+          let crc1 = 0x5A, crc2 = 0xA5;
+          for (let i = 0; i < len; i++) {
+            const b = dec(4 + i);
+            utf8.push(b);
+            crc1 = (crc1 ^ b) & 0xFF;
+            crc2 = ((crc2 + b * 7 + i) & 0xFF);
+          }
+          if (dec(4 + len) === crc1 && dec(5 + len) === crc2) {
+            // Decode UTF-8
+            let out = '';
+            for (let i = 0; i < utf8.length;) {
+              const b0 = utf8[i++];
+              if (b0 < 0x80) out += String.fromCharCode(b0);
+              else if ((b0 & 0xE0) === 0xC0) out += String.fromCharCode(((b0 & 0x1F) << 6) | (utf8[i++] & 0x3F));
+              else out += String.fromCharCode(((b0 & 0x0F) << 12) | ((utf8[i++] & 0x3F) << 6) | (utf8[i++] & 0x3F));
+            }
+            return { found: true, forensicId: out };
+          }
+        }
+      }
+    }
+    return { found: false, forensicId: null };
+  }
+
+  function bundleModules(modules, entryName) {
+    if (!Array.isArray(modules) || modules.length === 0) return '';
+    const norm = (name) => String(name || '').trim().replace(/^\.\//, '').replace(/\.(luau|lua)$/i, '');
+    const entry = norm(entryName || modules[0].name);
+    const lines = [];
+    lines.push('local __v9_mods = {}');
+    lines.push('local __v9_cache = {}');
+    lines.push('local __v9_orig_req = require');
+    lines.push('local function require(target)');
+    lines.push('  if type(target) == "string" then');
+    lines.push('    local k = string.gsub(string.gsub(target, "^%./", ""), "%.luau?$", "")');
+    lines.push('    if __v9_cache[k] ~= nil then return __v9_cache[k] end');
+    lines.push('    if __v9_mods[k] then');
+    lines.push('      local res = __v9_mods[k]()');
+    lines.push('      if res == nil then res = true end');
+    lines.push('      __v9_cache[k] = res');
+    lines.push('      return res');
+    lines.push('    end');
+    lines.push('  end');
+    lines.push('  if __v9_orig_req then return __v9_orig_req(target) end');
+    lines.push('  error("Module not found: " .. tostring(target))');
+    lines.push('end');
+    for (const mod of modules) {
+      const key = norm(mod.name);
+      lines.push(`__v9_mods[${JSON.stringify(key)}] = function()`);
+      lines.push(mod.code || '');
+      lines.push('end');
+    }
+    lines.push(`return require(${JSON.stringify(entry)})`);
+    return lines.join('\n');
+  }
+
+  function obfuscate(source, options = {}) {
+    const seed = options.seed !== undefined ? (options.seed >>> 0) : ((Math.random() * 0xFFFFFFFF) >>> 0);
+    const rng = createRNG(seed);
+    function sanitizePrefix(raw) {
+      if (!raw || typeof raw !== 'string') return '';
+      const map = { 'ç':'c','Ç':'C','ğ':'g','Ğ':'G','ı':'i','İ':'I','ö':'o','Ö':'O','ş':'s','Ş':'S','ü':'u','Ü':'U' };
+      let s = raw.replace(/[çÇğĞıİöÖşŞüÜ]/g, ch => map[ch] || ch).replace(/[^A-Za-z0-9_]/g, '');
+      if (!s) return '';
+      if (/^[0-9]/.test(s)) s = '_' + s;
+      return s;
+    }
+    const opts = {
+      controlFlowFlattening: options.controlFlowFlattening !== false,
+      constantEncryption: options.constantEncryption !== false,
+      antiTamper: options.antiTamper !== false,
+      antiHook: options.antiHook !== false,
+      antiDump: options.antiDump !== false,
+      antiSpy: options.antiSpy !== false,
+      mbaNumbers: options.mbaNumbers !== false,
+      superoperators: options.superoperators !== false,
+      junkInjection: options.junkInjection !== false,
+      fakeOpcodeCount: options.fakeOpcodeCount !== undefined ? Math.max(0, Math.min(32, Number(options.fakeOpcodeCount))) : 32,
+      decoyPrototypes: options.decoyPrototypes !== undefined ? Math.max(0, Math.min(6, Number(options.decoyPrototypes))) : 3,
+      identStyle: options.identStyle || 'lIlI',
+      varPrefix: sanitizePrefix(options.varPrefix || ''),
+      varLength: Math.max(4, Math.min(16, Number(options.varLength || 10))),
+      tamperMessage: (typeof options.tamperMessage === 'string' && options.tamperMessage.length > 0) ? options.tamperMessage : 'hell nah',
+      watermark: typeof options.watermark === 'string' ? options.watermark.trim() : '',
+      wasmCore: options.wasmCore || null,
+      minify: options.minify !== false,
+      heterogeneousVm: options.heterogeneousVm !== false,
+      vmArch: options.vmArch === 'stack' ? 'stack' : 'register',
+      rollingOpcodes: options.rollingOpcodes !== false,
+      registerPermutation: options.registerPermutation !== false,
+      stringSplitting: options.stringSplitting !== false,
+      junkAst: options.junkAst !== false,
+      antiTiming: options.antiTiming !== false,
+      placeIdLock: typeof options.placeIdLock === 'string' ? options.placeIdLock.trim() : '',
+      forensicId: typeof options.forensicId === 'string' ? options.forensicId.trim() : ''
+    };
+
+    const tokens = tokenize(source);
+    const ast = parse(tokens);
+    if (opts.junkAst && !options._isStage2) {
+      injectJunkAst(ast, rng);
+    }
+    const rootProto = compileChunk(ast, rng, opts);
+
+    // Randomize opcode mapping including 20 fake/decoy opcodes
+    const activeFakes = opts.junkInjection ? FAKE_OPS.slice(0, opts.fakeOpcodeCount) : [];
+    const allOps = REAL_OPS.concat(activeFakes);
+    const opPerm = rng.shuffle(allOps);
+    const opMap = {};
+    opPerm.forEach((name, idx) => { opMap[name] = idx; });
+
+    // 256-byte bijective S-Box
+    const sbox = rng.shuffle(Array.from({ length: 256 }, (_, idx) => idx));
+    const invSbox = new Array(256);
+    for (let i = 0; i < 256; i++) invSbox[sbox[i]] = i;
+    const sboxMask = rng.nextInt(19, 233);
+
+    // Per-build randomized cipher parameters (strictly < 2^31-1 intermediate product for Fengari/Lua5.3/LuaJIT/Luau)
+    const lcgA = (rng.nextInt(100, 250) * 4) + 1;
+    const lcgC = (rng.nextInt(1000, 50000) * 2) + 1;
+    const streamMul = rng.nextInt(3, 37);
+    const strMul = rng.nextInt(5, 29);
+    const numMul = rng.nextInt(5, 29);
+    const opQuadSalt = rng.nextInt(1, 13);
+    const aQuadSalt = rng.nextInt(1, 17);
+    const fbMul = rng.nextInt(3, 19) | 1;
+    const fbAdd = rng.nextInt(11, 241);
+    const strSeedXor = rng.nextInt(17, 241);
+    const chkInit = rng.nextInt(100000, 999999);
+    const chkPrime = (rng.nextInt(150, 490) * 2) + 1;
+    const feistelKey1 = rng.nextInt(13, 241);
+    const feistelKey2 = rng.nextInt(17, 239);
+
+    // Per-instruction PC-dependent encryption salts
+    const opSalt1 = rng.nextInt(3, 61);
+    const opSalt2 = rng.nextInt(7, 251);
+    const aSalt1 = rng.nextInt(11, 97);
+    const aSalt2 = rng.nextInt(1000, 65000);
+    const bSalt1 = rng.nextInt(13, 89);
+    const bSalt2 = rng.nextInt(1000, 65000);
+    const cSalt1 = rng.nextInt(17, 83);
+    const cSalt2 = rng.nextInt(1000, 65000);
+
+    // Shuffled instruction & proto layouts & constant tags
+    const iOrder = rng.shuffle([1, 2, 3, 4]);
+    const idxOp = iOrder[0], idxA = iOrder[1], idxB = iOrder[2], idxC = iOrder[3];
+
+    const rollMul = (rng.nextInt(3, 125) * 2) + 1;
+    const rollAdd = rng.nextInt(11, 241);
+
+    const tagPool = rng.shuffle([19, 47, 83, 137, 173, 211, 239]);
+    const tagNil = tagPool[0], tagNum = tagPool[1], tagStr = tagPool[2], tagStrSplit = tagPool[3];
+
+    const pKeySet = new Set();
+    function nextProtoKey() {
+      let k;
+      do { k = rng.nextInt(107, 9887); } while (pKeySet.has(k));
+      pKeySet.add(k);
+      return k;
+    }
+    const idxParams = nextProtoKey(), idxVararg = nextProtoKey(), idxStack = nextProtoKey();
+    const idxConsts = nextProtoKey(), idxUpvals = nextProtoKey(), idxCode = nextProtoKey(), idxProtos = nextProtoKey();
+    const idxPSalt = nextProtoKey(), idxPBias = nextProtoKey(), idxPStride = nextProtoKey(), idxPMod = nextProtoKey(), idxRSync = nextProtoKey();
+    const idxDecoyA = nextProtoKey(), idxDecoyB = nextProtoKey();
+    const kBias = rng.nextInt(17, 193);
+
+    // Jump-safe peephole pass for Superoperators
+    function fuseSuperoperators(p) {
+      for (const cp of p.protos) fuseSuperoperators(cp);
+      const code = p.code;
+      if (!code || code.length < 2) return;
+
+      const protectedPcs = new Set();
+      for (let i = 0; i < code.length; i++) {
+        const ins = code[i];
+        if (ins.op === 'JMP' || ins.op === 'FORPREP' || ins.op === 'FORLOOP') {
+          protectedPcs.add(i + 1 + ins.b);
+        } else if (ins.op === 'EQ' || ins.op === 'LT' || ins.op === 'LE' || ins.op === 'TEST' || ins.op === 'TFORLOOP') {
+          protectedPcs.add(i + 1);
+          protectedPcs.add(i + 2);
+        } else if (ins.op === 'LOADBOOL' && ins.c !== 0) {
+          protectedPcs.add(i + 1);
+          protectedPcs.add(i + 2);
+        }
+      }
+
+      const newCode = [];
+      const oldToNew = new Array(code.length + 1);
+      let i = 0;
+      while (i < code.length) {
+        oldToNew[i] = newCode.length;
+        if (i + 1 < code.length && !protectedPcs.has(i + 1)) {
+          const cur = code[i];
+          const nxt = code[i + 1];
+          if (cur.op === 'GETGLOBAL' && nxt.op === 'LOADK' && nxt.a === cur.a + 1) {
+            newCode.push({ op: 'SUPER_GETG_LOADK', a: cur.a, b: cur.b, c: nxt.b });
+            oldToNew[i + 1] = newCode.length - 1;
+            i += 2;
+            continue;
+          }
+          if (cur.op === 'LOADK' && nxt.op === 'RETURN' && nxt.a === cur.a && nxt.b === 2) {
+            newCode.push({ op: 'SUPER_LOADK_RET', a: cur.a, b: cur.b, c: 0 });
+            oldToNew[i + 1] = newCode.length - 1;
+            i += 2;
+            continue;
+          }
+        }
+        newCode.push(code[i]);
+        i++;
+      }
+      oldToNew[code.length] = newCode.length;
+
+      if (newCode.length !== code.length) {
+        for (let oldIdx = 0; oldIdx < code.length; oldIdx++) {
+          const ins = code[oldIdx];
+          if (ins.op === 'JMP' || ins.op === 'FORPREP' || ins.op === 'FORLOOP') {
+            const newIdx = oldToNew[oldIdx];
+            const oldTarget = oldIdx + 1 + ins.b;
+            const newTarget = oldTarget >= 0 && oldTarget <= code.length ? oldToNew[oldTarget] : newCode.length;
+            newCode[newIdx] = { op: ins.op, a: ins.a, b: newTarget - (newIdx + 1), c: ins.c };
+          }
+        }
+        p.code = newCode;
+      }
+    }
+
+    if (opts.superoperators) {
+      fuseSuperoperators(rootProto);
+    }
+    const callVariants = ['CALL', 'CALL_1', 'CALL_2', 'CALL_3'];
+    function polymorphCalls(p) {
+      for (const cp of p.protos) polymorphCalls(cp);
+      for (let i = 0; i < p.code.length; i++) {
+        if (p.code[i].op === 'CALL') {
+          p.code[i].op = callVariants[rng.nextInt(0, callVariants.length - 1)];
+        }
+      }
+    }
+    polymorphCalls(rootProto);
+
+    const bytes = [];
+    function writeU8(v) { bytes.push(v & 0xFF); }
+    function writeU32(v) {
+      v = v >>> 0;
+      bytes.push(v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF);
+    }
+    function writeF64(v) {
+      const buf = new ArrayBuffer(8);
+      new DataView(buf).setFloat64(0, v, true);
+      const u8 = new Uint8Array(buf);
+      const nk = rng.nextInt(1, 254);
+      bytes.push(nk);
+      for (let i = 0; i < 8; i++) bytes.push((u8[i] ^ ((nk + i * numMul) & 0xFF)) & 0xFF);
+    }
+    function utf8Bytes(s) {
+      const enc = [];
+      for (let i = 0; i < s.length; i++) {
+        let code = s.charCodeAt(i);
+        if (code < 0x80) enc.push(code);
+        else if (code < 0x800) enc.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F));
+        else enc.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+      }
+      return enc;
+    }
+    function writeStrBytes(enc) {
+      writeU32(enc.length);
+      const k = rng.nextInt(1, 254);
+      writeU8(k ^ strSeedXor);
+      for (let i = enc.length - 1; i >= 0; i--) {
+        const revIdx = enc.length - 1 - i;
+        writeU8((enc[i] ^ ((k + revIdx * strMul) & 0xFF)) & 0xFF);
+      }
+    }
+    function writeStr(s) {
+      writeStrBytes(utf8Bytes(s));
+    }
+
+    const regPrimes = [251, 509, 1021, 2039, 4093, 8191];
+    function serializeProto(p) {
+      const pOpSalt = rng.nextInt(13, 241);
+      const pRegBias = rng.nextInt(31, 499);
+      const needMod = Math.max(251, (p.maxStack || 32) + 64);
+      let pRegMod = 8191;
+      for (const pr of regPrimes) { if (pr >= needMod) { pRegMod = pr; break; } }
+      const pRegStride = opts.registerPermutation ? rng.nextInt(3, 247) : 1;
+      writeU8(p.params);
+      writeU8(p.isVararg);
+      writeU8(p.maxStack);
+      writeU8(pOpSalt);
+      writeU32(pRegBias);
+      writeU8(pRegStride);
+      writeU32(pRegMod);
+      writeU32(p.consts.length);
+      for (const c of p.consts) {
+        if (typeof c === 'number') {
+          writeU8(tagNum);
+          writeF64(c);
+        } else if (typeof c === 'string') {
+          const enc = utf8Bytes(c);
+          if (opts.constantEncryption && opts.stringSplitting && enc.length >= 6) {
+            writeU8(tagStrSplit);
+            const shardCount = Math.min(4, Math.max(2, rng.nextInt(2, 4)));
+            const shards = [];
+            let off = 0;
+            for (let si = 0; si < shardCount; si++) {
+              const remShards = shardCount - si;
+              const remBytes = enc.length - off;
+              const take = (si === shardCount - 1) ? remBytes : Math.max(1, Math.floor(remBytes / remShards));
+              shards.push(enc.slice(off, off + take));
+              off += take;
+            }
+            writeU8(shards.length);
+            for (const sh of shards) writeStrBytes(sh);
+          } else {
+            writeU8(tagStr);
+            writeStrBytes(enc);
+          }
+        } else {
+          writeU8(tagNil);
+        }
+      }
+      writeU32(p.upvals.length);
+      for (const u of p.upvals) {
+        writeU8(u.isLocal);
+        writeU8(u.index);
+      }
+
+      // Compute basic-block leaders for Rolling State Opcode Encryption
+      const leaders = new Set();
+      const rollSeeds = new Map();
+      const rollArr = new Uint8Array(p.code.length);
+      if (opts.rollingOpcodes && p.code.length > 0) {
+        leaders.add(1);
+        for (let i = 0; i < p.code.length; i++) {
+          const ins = p.code[i];
+          const pc1 = i + 1;
+          if (ins.op === 'JMP' || ins.op === 'FORPREP') {
+            const t = pc1 + 1 + ins.b;
+            if (t >= 1 && t <= p.code.length) leaders.add(t);
+          } else if (ins.op === 'FORLOOP') {
+            const t = pc1 + 1 + ins.b;
+            if (t >= 1 && t <= p.code.length) leaders.add(t);
+            if (pc1 + 1 <= p.code.length) leaders.add(pc1 + 1);
+          } else if (ins.op === 'EQ' || ins.op === 'LT' || ins.op === 'LE' || ins.op === 'TEST' || ins.op === 'TFORLOOP') {
+            if (pc1 + 1 <= p.code.length) leaders.add(pc1 + 1);
+            if (pc1 + 2 <= p.code.length) leaders.add(pc1 + 2);
+          } else if (ins.op === 'LOADBOOL' && ins.c !== 0) {
+            if (pc1 + 1 <= p.code.length) leaders.add(pc1 + 1);
+            if (pc1 + 2 <= p.code.length) leaders.add(pc1 + 2);
+          }
+        }
+        for (const L of leaders) rollSeeds.set(L, rng.nextInt(1, 254));
+        let curRoll = 0;
+        for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
+          if (rollSeeds.has(pc1)) curRoll = rollSeeds.get(pc1);
+          rollArr[pc1 - 1] = curRoll;
+          const rawOp = opMap[p.code[pc1 - 1].op];
+          curRoll = (curRoll * rollMul + rawOp + rollAdd) & 0xFF;
+        }
+      }
+      writeU32(rollSeeds.size);
+      for (const [lPc, lSeed] of rollSeeds.entries()) {
+        writeU32(lPc);
+        writeU8(lSeed);
+      }
+
+      writeU32(p.code.length);
+      if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions_v9 === 'function' && p.code.length > 0) {
+        const n = p.code.length;
+        const rawOps = new Uint8Array(n);
+        const rawA = new Uint32Array(n);
+        const rawB = new Uint32Array(n);
+        const rawC = new Uint32Array(n);
+        for (let i = 0; i < n; i++) {
+          const ins = p.code[i];
+          rawOps[i] = opMap[ins.op];
+          rawA[i] = ins.a >>> 0;
+          rawB[i] = ins.b >>> 0;
+          rawC[i] = ins.c >>> 0;
+        }
+        const packed = opts.wasmCore.encode_proto_instructions_v9(
+          rawOps, rawA, rawB, rawC, rollArr,
+          opSalt1 >>> 0, opQuadSalt >>> 0, opSalt2 >>> 0, pOpSalt >>> 0,
+          aSalt1 >>> 0, aQuadSalt >>> 0, aSalt2 >>> 0,
+          bSalt1 >>> 0, bSalt2 >>> 0,
+          cSalt1 >>> 0, cSalt2 >>> 0
+        );
+        for (let i = 0; i < packed.length; i++) bytes.push(packed[i]);
+      } else {
+        for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
+          const ins = p.code[pc1 - 1];
+          const rawOp = opMap[ins.op];
+          const pcMod = pc1 % 251;
+          const pcSq = pcMod * pcMod;
+          const rVal = rollArr[pc1 - 1];
+          const maskedOp = (rawOp ^ ((pc1 * opSalt1 + pcSq * opQuadSalt + opSalt2 + pOpSalt + rVal) & 0xFF)) & 0xFF;
+          const encA = ((ins.a >>> 0) + ((pc1 * aSalt1 + pcSq * aQuadSalt + aSalt2) >>> 0)) >>> 0;
+          const encB = ((ins.b >>> 0) + ((pc1 * bSalt1 + bSalt2) >>> 0)) >>> 0;
+          const encC = ((ins.c >>> 0) + ((pc1 * cSalt1 + cSalt2) >>> 0)) >>> 0;
+          writeU8(maskedOp);
+          writeU32(encA);
+          writeU32(encB);
+          writeU32(encC);
+        }
+      }
+      writeU32(p.protos.length);
+      for (const cp of p.protos) serializeProto(cp);
+    }
+
+    serializeProto(rootProto);
+
+    const masterKey = rng.nextInt(10000, 1048575);
+    let checksum = chkInit & 0xFFFFF;
+    let encBytes;
+
+    if (opts.wasmCore && typeof opts.wasmCore.encrypt_vm_payload === 'function') {
+      const res = opts.wasmCore.encrypt_vm_payload(
+        new Uint8Array(bytes),
+        new Uint8Array(sbox),
+        masterKey >>> 0,
+        lcgA >>> 0,
+        lcgC >>> 0,
+        streamMul >>> 0,
+        feistelKey1 >>> 0,
+        feistelKey2 >>> 0,
+        chkInit >>> 0,
+        chkPrime >>> 0
+      );
+      const n = bytes.length;
+      encBytes = res.slice(0, n);
+      checksum = (res[n] | (res[n + 1] << 8) | (res[n + 2] << 16) | (res[n + 3] << 24)) >>> 0;
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        checksum = (checksum ^ bytes[i]) & 0xFFFFF;
+        checksum = (checksum * chkPrime) & 0xFFFFF;
+      }
+      encBytes = new Uint8Array(bytes.length);
+      let ks = masterKey;
+      for (let i = 0; i < bytes.length; i++) {
+        ks = (ks * lcgA + lcgC) & 0xFFFFF;
+        const mask = ((ks >>> 12) ^ (i * streamMul)) & 0xFF;
+        encBytes[i] = (bytes[i] ^ mask) & 0xFF;
+      }
+      for (let i = 0; i < encBytes.length; i++) {
+        encBytes[i] = sbox[encBytes[i]];
+      }
+      for (let i = 1; i < encBytes.length; i++) {
+        encBytes[i] = (encBytes[i] ^ ((encBytes[i - 1] + feistelKey1) & 0xFF)) & 0xFF;
+      }
+      for (let i = encBytes.length - 2; i >= 0; i--) {
+        encBytes[i] = (encBytes[i] ^ ((encBytes[i + 1] + feistelKey2) & 0xFF)) & 0xFF;
+      }
+    }
+
+    // V8 Apex Round 4 (Rolling Non-Linear Byte Feedback) + Round 5 (Affine Bijective Permutation)
+    function gcdInt(a, b) { while (b !== 0) { const t = b; b = a % b; a = t; } return a; }
+    const encN = encBytes.length;
+    let permA = encN > 2 ? (rng.nextInt(3, 251) | 1) : 1;
+    if (encN > 2) {
+      let guard = 0;
+      while ((permA % encN === 0 || gcdInt(permA, encN) !== 1) && guard < 512) { permA += 2; guard++; }
+      if (gcdInt(permA, encN) !== 1) permA = 1;
+    }
+    const permB = encN > 1 ? rng.nextInt(1, encN - 1) : 0;
+    if (opts.wasmCore && typeof opts.wasmCore.apply_v8_crypto_layers === 'function') {
+      encBytes = opts.wasmCore.apply_v8_crypto_layers(encBytes, fbMul >>> 0, fbAdd >>> 0, permA >>> 0, permB >>> 0);
+    } else if (encN > 0) {
+      for (let i = 1; i < encN; i++) {
+        encBytes[i] = (encBytes[i] ^ ((encBytes[i - 1] * fbMul + fbAdd) & 0xFF)) & 0xFF;
+      }
+      const permOut = new Uint8Array(encN);
+      for (let i = 0; i < encN; i++) {
+        permOut[(i * permA + permB) % encN] = encBytes[i];
+      }
+      encBytes = permOut;
+    }
+
+    const spyExpected = opts.antiSpy ? 168 : 0;
+    const opSalt2Bound = (opSalt2 ^ (checksum & 0xFF) ^ spyExpected) & 0xFF;
+
+    const baseChars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_~'.split('');
+    const alpha = rng.shuffle(baseChars).join('');
+    let payload = '';
+    if (opts.wasmCore && typeof opts.wasmCore.base64_encode_custom === 'function') {
+      const alphaBytes = new Uint8Array(alpha.length);
+      for (let i = 0; i < alpha.length; i++) alphaBytes[i] = alpha.charCodeAt(i);
+      payload = opts.wasmCore.base64_encode_custom(encBytes, alphaBytes);
+    } else {
+      for (let i = 0; i < encBytes.length; i += 3) {
+        const b0 = encBytes[i];
+        const b1 = i + 1 < encBytes.length ? encBytes[i + 1] : 0;
+        const b2 = i + 2 < encBytes.length ? encBytes[i + 2] : 0;
+        const n = (b0 << 16) | (b1 << 8) | b2;
+        payload += alpha[(n >>> 18) & 63] + alpha[(n >>> 12) & 63] + alpha[(n >>> 6) & 63] + alpha[n & 63];
+      }
+    }
+    const padLen = (3 - (encBytes.length % 3)) % 3;
+
+    // Interleave real payload chunks with decoy chunks
+    const chunkCount = Math.min(10, Math.max(4, Math.floor(payload.length / 32)));
+    const chunkSize = Math.ceil(payload.length / chunkCount);
+    const realChunks = [];
+    for (let i = 0; i < payload.length; i += chunkSize) {
+      realChunks.push(payload.slice(i, i + chunkSize));
+    }
+    const chunkPool = [];
+    const realIndices = [];
+    for (let i = 0; i < realChunks.length; i++) {
+      if (opts.junkInjection && rng.nextInt(0, 1) === 0) {
+        let decoy = '';
+        const dLen = rng.nextInt(16, 44);
+        for (let k = 0; k < dLen; k++) decoy += alpha[rng.nextInt(0, 63)];
+        chunkPool.push(decoy);
+      }
+      realIndices.push(chunkPool.length + 1);
+      chunkPool.push(realChunks[i]);
+    }
+
+    // Encrypt tamper message stealthily (UTF-8 safe) so it never appears in plaintext
+    const trapMsg = opts.tamperMessage;
+    const trapBytes = typeof TextEncoder !== 'undefined'
+      ? Array.from(new TextEncoder().encode(trapMsg))
+      : Array.from(trapMsg, ch => ch.charCodeAt(0) & 0xFF);
+    const trapKey = rng.nextInt(17, 241);
+    const trapMul = rng.nextInt(3, 19);
+    const trapEnc = [];
+    for (let i = 0; i < trapBytes.length; i++) {
+      trapEnc.push((trapBytes[i] ^ ((trapKey + i * trapMul) & 0xFF)) & 0xFF);
+    }
+    const outerTrapKey = rng.nextInt(19, 239);
+    const outerTrapMul = rng.nextInt(5, 23);
+    const outerTrapEnc = [];
+    for (let i = 0; i < trapBytes.length; i++) {
+      outerTrapEnc.push((trapBytes[i] + ((outerTrapKey + i * outerTrapMul) & 0xFF)) & 0xFF);
+    }
+
+    // Encode invSbox + decoy fake S-Box to confuse static analysis
+    let invSboxStr = '';
+    for (let i = 0; i < 256; i++) {
+      const val = (invSbox[i] ^ ((sboxMask + i * 3) & 0xFF)) & 0xFF;
+      invSboxStr += val.toString(16).padStart(2, '0');
+    }
+    const decoySboxStr = encodeForensicDecoySbox(rng, opts.forensicId);
+    const outerTrapMode = rng.nextInt(0, 2);
+    const outerTrapEncV8 = [];
+    for (let i = 0; i < trapBytes.length; i++) {
+      const k = (outerTrapKey + i * outerTrapMul + (i * i) * 3) & 0xFF;
+      if (outerTrapMode === 0) outerTrapEncV8.push((trapBytes[i] + k) & 0xFF);
+      else if (outerTrapMode === 1) outerTrapEncV8.push((trapBytes[i] - k + 256) & 0xFF);
+      else outerTrapEncV8.push((k - trapBytes[i] + 256) & 0xFF);
+    }
+
+    const opSaltVarVal = rng.nextInt(17, 99);
+    const tamperOkVal = rng.nextInt(10001, 89999);
+    // Compute VM self-integrity hash over alpha, decoySbox, sboxRaw, chunkTbl, idxTbl, opSaltVar, tamperOkVal, and key params
+    const vmMaterial = alpha + '|' + decoySboxStr + '|' + invSboxStr + '|' + chunkPool.join('|') + '|' + realIndices.join(',') +
+      '|' + [opSaltVarVal, tamperOkVal, rollMul, rollAdd, lcgA, lcgC, streamMul, feistelKey1, feistelKey2, fbMul, fbAdd, permA, permB, opSalt1, opQuadSalt, aSalt1, aQuadSalt, bSalt1, cSalt1, numMul, idxOp, idxA, idxB, idxC, idxConsts, idxCode, idxProtos, kBias].join(',');
+    let vmHash = 0x5A5A5;
+    if (opts.wasmCore && typeof opts.wasmCore.compute_vm_hash === 'function') {
+      const matBytes = new Uint8Array(vmMaterial.length);
+      for (let i = 0; i < vmMaterial.length; i++) matBytes[i] = vmMaterial.charCodeAt(i) & 0xFF;
+      vmHash = opts.wasmCore.compute_vm_hash(matBytes, 0x5A5A5, chkPrime >>> 0) >>> 0;
+    } else {
+      for (let i = 0; i < vmMaterial.length; i++) {
+        vmHash = (vmHash ^ vmMaterial.charCodeAt(i)) & 0xFFFFF;
+        vmHash = (vmHash * chkPrime) & 0xFFFFF;
+      }
+    }
+
+    const aSalt2Bound = (aSalt2 ^ (vmHash & 0xFFFF)) >>> 0;
+    // Complete identifier mangler
+    const usedIds = new Set();
+    let idCounter = 0;
+    function g() {
+      let name;
+      const pfx = opts.varPrefix ? (opts.varPrefix + '_') : '';
+      const len = opts.varLength;
+      do {
+        idCounter++;
+        if (opts.identStyle === 'lIlI') {
+          const chars = ['l', 'I', '1'];
+          let s = rng.nextInt(0, 1) ? 'l' : 'I';
+          for (let k = 0; k < len; k++) s += chars[rng.nextInt(0, 2)];
+          name = pfx + s;
+        } else if (opts.identStyle === 'hex') {
+          const hexLen = Math.max(4, Math.min(8, len));
+          name = (pfx ? pfx + '0x' : '_0x') + (rng.nextU32().toString(16).padStart(hexLen, '0').slice(0, hexLen));
+        } else if (opts.identStyle === 'underscore') {
+          const alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+          let s = '_'.repeat(Math.max(2, Math.min(5, Math.floor(len / 2))));
+          for (let k = 0; k < Math.max(3, len - 2); k++) s += alnum[rng.nextInt(0, alnum.length - 1)];
+          name = pfx + s;
+        } else if (opts.identStyle === 'random') {
+          const alpha = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+          const alnum = alpha + '0123456789_';
+          let s = alpha[rng.nextInt(0, alpha.length - 1)];
+          for (let k = 0; k < len - 1; k++) s += alnum[rng.nextInt(0, alnum.length - 1)];
+          name = pfx + s;
+        } else {
+          name = (pfx || '_') + idCounter.toString(36);
+        }
+      } while (usedIds.has(name) || KEYWORDS.has(name));
+      usedIds.add(name);
+      return name;
+    }
+
+    const v = {};
+    const symList = [
+      'bitRef', 'band', 'bxor', 'lshift', 'rshift',
+      'bx', 'by', 'br', 'bp', 'ba', 'bb', 'bn',
+      'floor', 'sbyte', 'schar', 'tconcat', 'select', 'unpack', 'type', 'getmetatable', 'tonumber', 'ssub', 'printFn', 'pcallFn', 'packFn', 'env',
+      'chunkTbl', 'idxTbl', 'payloadBuf', 'payload', 'alpha', 'alphaMap', 'raw', 'pad', 'state', 'key', 'chk',
+      'sboxRaw', 'invSboxTbl', 'opSalt2Dyn', 'vmChk', 'vmMat', 'trapTbl', 'trapFn', 'aSalt2Dyn', 'execOk', 'execRes',
+      'plen', 'c1', 'c2', 'c3', 'c4', 'cn', 'cm', 'cv', 'tamperFlag',
+      'pos', 'ru8', 'ru32', 'rf64', 'rstr', 'rproto', 'root', 'decStr', 'unmaskI32',
+      'b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8', 'sign', 'exp', 'mant', 'fv', 'ru', 'sl', 'sk', 'st',
+      'p_np', 'p_va', 'p_ms', 'p_nc', 'p_cs', 'p_ct', 'p_nu', 'p_us', 'p_ni', 'p_cd', 'p_npr', 'p_ps', 'p_res', 'p_it',
+      'readUp', 'writeUp', 'uArg', 'uVal',
+      'exec', 'proto', 'upvals', 'R', 'args', 'narg', 'np', 'consts', 'code', 'protos', 'pc', 'top', 'openUp', 'closeUp',
+      'cFrom', 'ck', 'cu', 'ins', 'op', 'a', 'b', 'c', 'i',
+      't1', 't2', 't3', 't4', 't5', 't6', 'opSaltVar', 'umVal', 'umMask', 'pSalt', 'pBias', 'rtSig', 'p_psalt', 'p_pbias', 'outerOk', 'outerRes', 'outerEnv', 'outerT', 'outerR', 'outerI', 'decKey', 'dkT', 'dkK', 'dkR', 'dkI', 'decoySbox', 'permTmp', 'numK', 'pcMod', 'pairsFn', 'dbgTbl', 'dbgInfo', 'chkFns', 'chkRef', 'chkOk', 'chkInfo', 'outerA', 'outerB', 'pStride', 'pMod', 'p_pstride', 'p_pmod', 'p_rs', 'p_rn', 'p_rk', 'rSync', 'roll', 'rsVal', 'rmFn', 'rmArg', 'S', 'sp', 'osTbl', 'clkFn', 't0', 'gmRef', 'pidVal', 'shN', 'shT', 'shI', 'shBuf', 'charLut', 'sOut', 'sF', 'lnOk', 'lnInf'
+    ];
+    for (const s of symList) v[s] = g();
+
+    function obfNum(num) {
+      const style = rng.nextInt(0, opts.mbaNumbers ? 4 : 2);
+      if (style === 0) {
+        const k1 = rng.nextInt(23, 991);
+        const k2 = rng.nextInt(11, 499);
+        return `(${num + k1 - k2}-${k1}+${k2})`;
+      } else if (style === 1 && num >= 0 && num < 65535) {
+        const k = rng.nextInt(100, 4095);
+        return `${v.bxor}(${num ^ k},${k})`;
+      } else if (style === 3 && num >= 0 && num < 65535) {
+        const k = rng.nextInt(37, 4091);
+        return `(${v.bxor}(${num},${k})+2*${v.band}(${num},${k})-${k})`;
+      } else if (style === 4 && num >= 0 && num < 65535) {
+        const k1 = rng.nextInt(17, 1021);
+        const k2 = rng.nextInt(13, 509);
+        return `(${v.bxor}(${num + k2},${k1})+2*${v.band}(${num + k2},${k1})-${k1 + k2})`;
+      } else {
+        const k = rng.nextInt(19, 997);
+        return `(${num - k}+${k})`;
+      }
+    }
+
+    function opaqueTrue() {
+      const n = rng.nextInt(13, 97);
+      const kind = rng.nextInt(0, 2);
+      if (kind === 0) return `(((${v.opSaltVar}*${v.opSaltVar}+${v.opSaltVar})%2)==0)`;
+      if (kind === 1) return `(((${n}*${n}+${n})%2)==0)`;
+      return `(${v.bxor}(${n},${n})==0)`;
+    }
+
+    const strMarker = rng.nextInt(100000, 999999);
+    const strSplitMarker = strMarker + rng.nextInt(1000, 9999);
+    const getConstExpr = (idxExpr) => opts.constantEncryption
+      ? `${v.decStr}(${v.consts},(${idxExpr})+${kBias})`
+      : `${v.consts}[(${idxExpr})+${kBias}]`;
+
+    // Register slot expression (Affine Bijective Permutation when registerPermutation is ON)
+    const regSlot = (expr) => opts.registerPermutation
+      ? `${v.rmFn}(${expr})`
+      : `(${expr})+${v.pBias}`;
+    const R = (expr) => `${v.R}[${regSlot(expr)}]`;
+    const isStackVm = opts.vmArch === 'stack';
+
+    // Stack-VM helpers (explicit operand evaluation stack S, sp)
+    const sBin = (opSym) => isStackVm
+      ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.c)};local ${v.t1}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1;local ${v.t2}=${v.S}[${v.sp}];${v.S}[${v.sp}]=${v.t2}${opSym}${v.t1};${R(v.a)}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+      : `${R(v.a)}=${R(v.b)}${opSym}${R(v.c)}`;
+
+    const opHandlers = {
+      LOADK: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${getConstExpr(`${v.b}+1`)};${R(v.a)}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${getConstExpr(`${v.b}+1`)}`,
+      LOADNIL: `for ${v.i}=${v.a},${v.b} do ${R(v.i)}=nil end`,
+      LOADBOOL: `${R(v.a)}=(${v.b}~=0);if ${v.c}~=0 then ${v.pc}=${v.pc}+1 end`,
+      MOVE: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${R(v.a)}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${R(v.b)}`,
+      GETGLOBAL: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${R(v.a)}=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}]`,
+      SETGLOBAL: `${v.env}[${getConstExpr(`${v.b}+1`)}]=${R(v.a)}`,
+      GETUPVAL: `${R(v.a)}=${v.readUp}(${v.upvals}[${v.b}+1])`,
+      SETUPVAL: `${v.writeUp}(${v.upvals}[${v.b}+1],${R(v.a)})`,
+      CLOSE: `${v.closeUp}(${v.a})`,
+      NEWTABLE: `${R(v.a)}={}`,
+      GETTABLE: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.c)};local ${v.t1}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1;${R(v.a)}=${v.S}[${v.sp}][${v.t1}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${R(v.b)}[${R(v.c)}]`,
+      SETTABLE: `${R(v.a)}[${R(v.b)}]=${R(v.c)}`,
+      SETLIST: `local ${v.t1}=${R(v.a)};local ${v.t2}=${v.b}==0 and(${v.top}-${v.a})or ${v.b};for ${v.i}=1,${v.t2} do ${v.t1}[${v.c}+${v.i}]=${R(`${v.a}+${v.i}`)} end`,
+      SELF: `${R(`${v.a}+1`)}=${R(v.b)};${R(v.a)}=${R(v.b)}[${R(v.c)}]`,
+      ADD: sBin('+'),
+      SUB: sBin('-'),
+      MUL: sBin('*'),
+      DIV: sBin('/'),
+      IDIV: isStackVm
+        ? `${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.b)};${v.sp}=${v.sp}+1;${v.S}[${v.sp}]=${R(v.c)};local ${v.t1}=${v.S}[${v.sp}];${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1;${R(v.a)}=${v.floor}(${v.S}[${v.sp}]/${v.t1});${v.S}[${v.sp}]=nil;${v.sp}=${v.sp}-1`
+        : `${R(v.a)}=${v.floor}(${R(v.b)}/${R(v.c)})`,
+      MOD: sBin('%'),
+      POW: sBin('^'),
+      CONCAT: `local ${v.t1}=${R(v.b)};for ${v.i}=${v.b}+1,${v.c} do ${v.t1}=${v.t1}..${R(v.i)} end;${R(v.a)}=${v.t1}`,
+      UNM: `${R(v.a)}=-${R(v.b)}`,
+      NOT: `${R(v.a)}=not ${R(v.b)}`,
+      LEN: `${R(v.a)}=#${R(v.b)}`,
+      JMP: `${v.pc}=${v.pc}+${v.b}`,
+      EQ: `if((${R(v.b)}==${R(v.c)})~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      LT: `if((${R(v.b)}<${R(v.c)})~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      LE: `if((${R(v.b)}<=${R(v.c)})~=(${v.a}~=0))then ${v.pc}=${v.pc}+1 end`,
+      TEST: `if(not ${R(v.a)})==(${v.c}~=0)then ${v.pc}=${v.pc}+1 end`,
+      CALL: (function() {
+        const varInvoke = opts.registerPermutation
+          ? `local ${v.t4}={};for ${v.i}=1,${v.t1} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}`)} end;${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.t4},1,${v.t1})))`
+          : `${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.R},${v.a}+1+${v.pBias},${v.a}+${v.t1}+${v.pBias})))`;
+        return `local ${v.sF}=${R(v.a)};local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);local ${v.t2},${v.t3};` +
+          `if ${v.t1}==0 then ${v.t2},${v.t3}=${v.packFn}(${v.sF}()) elseif ${v.t1}==1 then ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${R(`${v.a}+1`)})) elseif ${v.t1}==2 then ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${R(`${v.a}+1`)},${R(`${v.a}+2`)})) else ${varInvoke} end;` +
+          `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end`;
+      })(),
+      CALL_1: (function() {
+        const varInvoke = opts.registerPermutation
+          ? `local ${v.t4}={};for ${v.i}=1,${v.t1} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}`)} end;${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.t4},1,${v.t1})))`
+          : `${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.R},${v.a}+1+${v.pBias},${v.a}+${v.t1}+${v.pBias})))`;
+        return `local ${v.sF}=${R(v.a)};local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);` +
+          `if ${v.c}==1 then if ${v.t1}==1 then ${v.sF}(${R(`${v.a}+1`)}) elseif ${v.t1}==0 then ${v.sF}() elseif ${v.t1}==2 then ${v.sF}(${R(`${v.a}+1`)},${R(`${v.a}+2`)}) else local ${v.t4}={};for ${v.i}=1,${v.t1} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}`)} end;${v.sF}(${v.unpack}(${v.t4},1,${v.t1})) end ` +
+          `else local ${v.t2},${v.t3};if ${v.t1}==1 then ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${R(`${v.a}+1`)})) elseif ${v.t1}==0 then ${v.t2},${v.t3}=${v.packFn}(${v.sF}()) else ${varInvoke} end;` +
+          `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end end`;
+      })(),
+      CALL_2: (function() {
+        const varInvoke = opts.registerPermutation
+          ? `local ${v.t4}={};for ${v.i}=1,${v.t1} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}`)} end;${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.t4},1,${v.t1})))`
+          : `${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.R},${v.a}+1+${v.pBias},${v.a}+${v.t1}+${v.pBias})))`;
+        return `local ${v.sF}=${R(v.a)};local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);` +
+          `if ${v.c}==2 and ${v.t1}==1 then ${R(v.a)}=${v.sF}(${R(`${v.a}+1`)}) elseif ${v.c}==2 and ${v.t1}==2 then ${R(v.a)}=${v.sF}(${R(`${v.a}+1`)},${R(`${v.a}+2`)}) elseif ${v.c}==2 and ${v.t1}==0 then ${R(v.a)}=${v.sF}() ` +
+          `else local ${v.t2},${v.t3};${varInvoke};if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end end`;
+      })(),
+      CALL_3: (function() {
+        const varInvoke = opts.registerPermutation
+          ? `local ${v.t4}={};for ${v.i}=1,${v.t1} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}`)} end;${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.t4},1,${v.t1})))`
+          : `${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.R},${v.a}+1+${v.pBias},${v.a}+${v.t1}+${v.pBias})))`;
+        return `local ${v.sF}=${R(v.a)};local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);` +
+          `if ${v.c}==1 and ${v.t1}==1 then ${v.sF}(${R(`${v.a}+1`)}) elseif ${v.c}==1 and ${v.t1}==2 then ${v.sF}(${R(`${v.a}+1`)},${R(`${v.a}+2`)}) ` +
+          `else local ${v.t2},${v.t3};if ${v.t1}==2 then ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${R(`${v.a}+1`)},${R(`${v.a}+2`)})) elseif ${v.t1}==1 then ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${R(`${v.a}+1`)})) else ${varInvoke} end;` +
+          `if ${v.c}==0 then for ${v.i}=1,${v.t3} do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end;${v.top}=${v.a}+${v.t3}-1 else for ${v.i}=1,${v.c}-1 do ${R(`${v.a}+${v.i}-1`)}=${v.t2}[${v.i}] end end end`;
+      })(),
+      RETURN: opts.registerPermutation
+        ? `${v.closeUp}(0);if ${v.b}==0 then local ${v.t4}={};local ${v.t5}=${v.top}-${v.a}+1;for ${v.i}=1,${v.t5} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}-1`)} end;return ${v.unpack}(${v.t4},1,${v.t5}) elseif ${v.b}==1 then return else local ${v.t4}={};local ${v.t5}=${v.b}-1;for ${v.i}=1,${v.t5} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}-1`)} end;return ${v.unpack}(${v.t4},1,${v.t5}) end`
+        : `${v.closeUp}(0);if ${v.b}==0 then return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.top}+${v.pBias}) elseif ${v.b}==1 then return else return ${v.unpack}(${v.R},${v.a}+${v.pBias},${v.a}+${v.b}-2+${v.pBias}) end`,
+      CLOSURE: `local ${v.t1}=${v.protos}[${v.b}+1];local ${v.t2}={};for ${v.i}=1,#${v.t1}[${idxUpvals}] do local ${v.t3}=${v.t1}[${idxUpvals}][${v.i}];` +
+        `if ${v.t3}[1]==1 then local ${v.t4}=${v.t3}[2];local ${v.t5}=${v.openUp}[${v.t4}];if not ${v.t5} then ${v.t5}={0,${v.R},${regSlot(v.t4)}};${v.openUp}[${v.t4}]=${v.t5} end;${v.t2}[${v.i}]=${v.t5} ` +
+        `else ${v.t2}[${v.i}]=${v.upvals}[${v.t3}[2]+1] end end;${R(v.a)}=${v.exec}(${v.t1},${v.env},${v.t2})`,
+      VARARG: `local ${v.t1}=${v.b}==0 and #${v.args} or(${v.b}-1);for ${v.i}=1,${v.t1} do ${R(`${v.a}+${v.i}-1`)}=${v.args}[${v.i}] end;if ${v.b}==0 then ${v.top}=${v.a}+${v.t1}-1 end`,
+      FORPREP: `${R(v.a)}=${R(v.a)}-${R(`${v.a}+2`)};${v.pc}=${v.pc}+${v.b}`,
+      FORLOOP: `local ${v.t1}=${R(`${v.a}+2`)};local ${v.t2}=${R(v.a)}+${v.t1};${R(v.a)}=${v.t2};local ${v.t3}=${R(`${v.a}+1`)};` +
+        `if(${v.t1}>0 and ${v.t2}<=${v.t3})or(${v.t1}<=0 and ${v.t2}>=${v.t3})then ${v.pc}=${v.pc}+${v.b};${R(`${v.a}+3`)}=${v.t2} end`,
+      TFORLOOP: `if ${v.type}(${R(v.a)})=="table" then local ${v.t3}=${v.getmetatable}(${R(v.a)});if not(${v.t3} and ${v.t3}.__call)then ${R(`${v.a}+1`)}=${R(v.a)};${R(v.a)}=next;${R(`${v.a}+2`)}=nil end end;local ${v.t1},${v.t2}=${v.packFn}(${R(v.a)}(${R(`${v.a}+1`)},${R(`${v.a}+2`)}));` +
+        `for ${v.i}=1,${v.c} do ${R(`${v.a}+2+${v.i}`)}=${v.t1}[${v.i}] end;` +
+        `if ${R(`${v.a}+3`)}~=nil then ${R(`${v.a}+2`)}=${R(`${v.a}+3`)} else ${v.pc}=${v.pc}+1 end`,
+      SUPER_GETG_LOADK: `local ${v.t1}=${getConstExpr(`${v.b}+1`)};${R(v.a)}=(${v.t1}=="\\95\\69\\78\\86")and ${v.env} or ${v.env}[${v.t1}];${R(`${v.a}+1`)}=${getConstExpr(`${v.c}+1`)}`,
+      SUPER_LOADK_RET: `${v.closeUp}(0);return ${getConstExpr(`${v.b}+1`)}`
+    };
+
+    // 20 Fake/Decoy Opcodes
+    opHandlers.FAKE0 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}(${v.R}[${v.b}+${v.pBias}]or 0,${v.c});${v.pc}=${v.pc}+(${v.a}%2)`;
+    opHandlers.FAKE1 = `${v.R}[${v.a}+${v.pBias}]=${v.consts}[(${v.b}%#${v.consts})+1]`;
+    opHandlers.FAKE2 = `local ${v.t1}=${v.R}[${v.b}+${v.pBias}]or{};${v.R}[${v.a}+${v.pBias}]=${v.t1}[${v.c}]`;
+    opHandlers.FAKE3 = `if ${v.R}[${v.a}+${v.pBias}]==${v.R}[${v.b}+${v.pBias}] then ${v.pc}=${v.pc}+${v.c} end`;
+    opHandlers.FAKE4 = `${v.R}[${v.a}+${v.pBias}]=${v.band}(${v.R}[${v.b}+${v.pBias}]or 1,${v.c}+255)`;
+    opHandlers.FAKE5 = `${v.env}[${v.consts}[1]]=${v.R}[${v.a}+${v.pBias}]`;
+    opHandlers.FAKE6 = `local ${v.t1}=${v.packFn}(${v.R}[${v.b}+${v.pBias}]);${v.R}[${v.a}+${v.pBias}]=${v.t1}[1]`;
+    opHandlers.FAKE7 = `${v.R}[${v.a}+${v.pBias}]=${v.lshift}(${v.R}[${v.b}+${v.pBias}]or 0,${v.c}%8)`;
+    opHandlers.FAKE8 = `${v.R}[${v.a}+${v.pBias}]=${v.rshift}(${v.R}[${v.b}+${v.pBias}]or 0,${v.c}%8)`;
+    opHandlers.FAKE9 = `for ${v.i}=1,${v.b}%4 do ${v.R}[${v.a}+${v.pBias}]=${v.i} end`;
+    opHandlers.FAKE10 = `${v.R}[${v.a}+${v.pBias}]=(${v.R}[${v.b}+${v.pBias}]or 0)*(${v.c}+1)`;
+    opHandlers.FAKE11 = `${v.closeUp}(${v.a}+99);${v.R}[${v.a}+${v.pBias}]=nil`;
+    opHandlers.FAKE12 = `${v.R}[${v.a}+${v.pBias}]=${v.exec}(${v.protos}[1],${v.env},${v.upvals})`;
+    opHandlers.FAKE13 = `${v.R}[${v.a}+${v.pBias}]=${v.readUp}(${v.upvals}[1])`;
+    opHandlers.FAKE14 = `${v.writeUp}(${v.upvals}[1],${v.R}[${v.b}+${v.pBias}])`;
+    opHandlers.FAKE15 = `if ${opaqueTrue()} then ${v.R}[${v.a}+${v.pBias}]=${v.R}[${v.b}+${v.pBias}] else ${v.pc}=${v.pc}+1 end`;
+    opHandlers.FAKE16 = `${v.R}[${v.a}+${v.pBias}]=${v.tonumber}(${v.R}[${v.b}+${v.pBias}])or 0`;
+    opHandlers.FAKE17 = `${v.R}[${v.a}+${v.pBias}]=${v.schar}((${v.b}%90)+33)`;
+    opHandlers.FAKE18 = `local ${v.t1}=#${v.code};${v.R}[${v.a}+${v.pBias}]=${v.t1}-${v.c}`;
+    opHandlers.FAKE19 = `if ${v.op}==${obfNum(999)} then ${v.R}[${v.a}+${v.pBias}]=${v.env} end`;
+    opHandlers.FAKE20 = `local ${v.t1}=${v.b}==0 and(${v.top}-${v.a})or(${v.b}-1);local ${v.t4}={};for ${v.i}=1,${v.t1} do ${v.t4}[${v.i}]=${R(`${v.a}+${v.i}`)} end;if ${v.type}(${R(v.a)})=="function" then local ${v.t2},${v.t3}=${v.packFn}(${R(v.a)}(${v.unpack}(${v.t4},1,${v.t1})));${R(v.a)}=${v.t2}[1] end`;
+    opHandlers.FAKE21 = `local ${v.sF}=${R(v.a)};local ${v.t1}=${v.b}-1;if ${v.type}(${v.sF})=="function" and ${v.t1}>=0 then local ${v.t2},${v.t3}=${v.packFn}(${v.sF}(${v.unpack}(${v.R},${v.a}+1,${v.a}+${v.t1})));${v.top}=${v.a}+${v.t3} end`;
+    opHandlers.FAKE22 = `local ${v.sF}=${R(v.a)};if ${v.type}(${v.sF})=="function" then local ${v.t2}=${v.sF}(${R(`${v.a}+1`)});${R(v.a)}=${v.t2} end`;
+    opHandlers.FAKE23 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+6,${v.c}+22)`;
+    opHandlers.FAKE24 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+7,${v.c}+29)`;
+    opHandlers.FAKE25 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+8,${v.c}+36)`;
+    opHandlers.FAKE26 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+9,${v.c}+43)`;
+    opHandlers.FAKE27 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+10,${v.c}+50)`;
+    opHandlers.FAKE28 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+11,${v.c}+57)`;
+    opHandlers.FAKE29 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+12,${v.c}+64)`;
+    opHandlers.FAKE30 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+13,${v.c}+71)`;
+    opHandlers.FAKE31 = `${v.R}[${v.a}+${v.pBias}]=${v.bxor}((${v.R}[${v.b}+${v.pBias}]or 0)+14,${v.c}+78)`;
+
+    function buildDispatchTree(lo, hi) {
+      if (lo === hi) return opHandlers[opPerm[lo]];
+      if (hi - lo === 1) {
+        return `if ${v.op}==${obfNum(lo)} then ${opHandlers[opPerm[lo]]} else ${opHandlers[opPerm[hi]]} end`;
+      }
+      const span = hi - lo;
+      const quarter = Math.max(1, span >> 2);
+      const mid = rng.nextInt(lo + quarter, hi - quarter);
+      return `if ${v.op}<=${obfNum(mid)} then ${buildDispatchTree(lo, mid)} else ${buildDispatchTree(mid + 1, hi)} end`;
+    }
+
+    const dispatchCode = buildDispatchTree(0, opPerm.length - 1);
+
+    // Encrypted stdlib key helper (zero plaintext Lua API names inside VM!)
+    function decEsc(str) {
+      let out = '';
+      for (let i = 0; i < str.length; i++) out += '\\' + str.charCodeAt(i);
+      return '"' + out + '"';
+    }
+    const dkMul = rng.nextInt(5, 29);
+    function encApiKey(str) {
+      const k = rng.nextInt(17, 239);
+      const arr = [];
+      for (let i = 0; i < str.length; i++) arr.push((str.charCodeAt(i) + ((k + i * dkMul) & 0xFF)) & 0xFF);
+      return `${v.decKey}({${arr.join(',')}},${k})`;
+    }
+
+    const bodyParts = [];
+    bodyParts.push(`return(function(...)local ${v.outerOk},${v.outerRes}=pcall(function()`);
+    bodyParts.push(`local ${v.env}=(getfenv and getfenv(0))or _ENV or _G;`);
+    bodyParts.push(`local ${v.schar}=${v.env}[${decEsc('string')}][${decEsc('char')}];local ${v.tconcat}=${v.env}[${decEsc('table')}][${decEsc('concat')}];local ${v.charLut}={};for ${v.i}=0,255 do ${v.charLut}[${v.i}]=${v.schar}(${v.i}) end;`);
+    bodyParts.push(`local function ${v.decKey}(${v.dkT},${v.dkK})local ${v.dkR}={};for ${v.dkI}=1,#${v.dkT} do ${v.dkR}[${v.dkI}]=${v.schar}((${v.dkT}[${v.dkI}]-(${v.dkK}+(${v.dkI}-1)*${dkMul}))%256) end;return ${v.tconcat}(${v.dkR}) end;`);
+    bodyParts.push(`local ${v.floor}=${v.env}[${encApiKey('math')}][${encApiKey('floor')}];`);
+    bodyParts.push(`local ${v.sbyte},${v.ssub}=${v.env}[${encApiKey('string')}][${encApiKey('byte')}],${v.env}[${encApiKey('string')}][${encApiKey('sub')}];`);
+    bodyParts.push(`local ${v.select},${v.type},${v.getmetatable},${v.tonumber},${v.pairsFn}=${v.env}[${encApiKey('select')}],${v.env}[${encApiKey('type')}],${v.env}[${encApiKey('getmetatable')}],${v.env}[${encApiKey('tonumber')}],${v.env}[${encApiKey('pairs')}];`);
+    bodyParts.push(`local ${v.printFn},${v.pcallFn}=${v.env}[${encApiKey('print')}],${v.env}[${encApiKey('pcall')}];`);
+    bodyParts.push(`local ${v.unpack}=${v.env}[${encApiKey('table')}][${encApiKey('unpack')}]or ${v.env}[${encApiKey('unpack')}];`);
+    bodyParts.push(`local ${v.packFn}=function(...)return{...},${v.select}("#",...)end;`);
+    const bitFallback = `local ${v.bitRef}=${v.env}[${encApiKey('bit32')}];` +
+      `local ${v.band}=(${v.bitRef} and ${v.bitRef}[${encApiKey('band')}])or function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 and ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}+${v.bb}==2 then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return ${v.floor}(${v.br}) end;return ${v.br} end;` +
+      `local ${v.bxor}=(${v.bitRef} and ${v.bitRef}[${encApiKey('bxor')}])or function(${v.bx},${v.by})local ${v.br},${v.bp}=0.0,1.0;${v.bx}=${v.bx}%4294967296.0;${v.by}=${v.by}%4294967296.0;while ${v.bx}>0 or ${v.by}>0 do local ${v.ba},${v.bb}=${v.bx}%2,${v.by}%2;if ${v.ba}~=${v.bb} then ${v.br}=${v.br}+${v.bp} end;${v.bx}=(${v.bx}-${v.ba})/2;${v.by}=(${v.by}-${v.bb})/2;${v.bp}=${v.bp}*2.0 end;if ${v.br}<2147483648 then return ${v.floor}(${v.br}) end;return ${v.br} end;` +
+      `local ${v.lshift}=(${v.bitRef} and ${v.bitRef}[${encApiKey('lshift')}])or function(${v.bx},${v.bn})return(${v.bx}*(2^${v.bn}))%4294967296 end;` +
+      `local ${v.rshift}=(${v.bitRef} and ${v.bitRef}[${encApiKey('rshift')}])or function(${v.bx},${v.bn})return ${v.floor}((${v.bx}%4294967296)/(2^${v.bn}))end;`;
+    bodyParts.push(bitFallback);
+    bodyParts.push(`local ${v.opSaltVar}=${opSaltVarVal};`);
+    bodyParts.push(`local ${v.tamperFlag}=${obfNum(tamperOkVal)};local ${v.trapTbl}={${trapEnc.map(x => obfNum(x)).join(',')}};local function ${v.trapFn}()local ${v.t1}={};for ${v.i}=1,#${v.trapTbl} do ${v.t1}[${v.i}]=${v.schar}(${v.bxor}(${v.trapTbl}[${v.i}],(${trapKey}+(${v.i}-1)*${trapMul})%256)) end;${v.printFn}(${v.tconcat}(${v.t1})) end;`);
+
+    if (opts.antiHook) {
+      bodyParts.push(`if ${v.type}(${v.pcallFn})~=${encApiKey('function')} or ${v.type}(${v.sbyte})~=${encApiKey('function')} or ${v.type}(${v.tconcat})~=${encApiKey('function')} or ${v.type}(${v.getmetatable})~=${encApiKey('function')} then return nil end;`);
+      bodyParts.push(`local ${v.dbgTbl}=${v.env}[${encApiKey('debug')}];if ${v.type}(${v.dbgTbl})==${encApiKey('table')} then local ${v.dbgInfo}=${v.dbgTbl}[${encApiKey('getinfo')}];if ${v.type}(${v.dbgInfo})==${encApiKey('function')} then local ${v.t4},${v.chkRef}=${v.pcallFn}(${v.dbgInfo},${v.type},"S");if ${v.t4} and ${v.chkRef} and ${v.chkRef}.what then local ${v.chkFns}={${v.pcallFn},${v.sbyte},${v.schar},${v.tconcat},${v.tonumber},${v.select},${v.getmetatable}};for ${v.i}=1,#${v.chkFns} do local ${v.chkOk},${v.chkInfo}=${v.pcallFn}(${v.dbgInfo},${v.chkFns}[${v.i}],"S");if ${v.chkOk} and ${v.chkInfo} and ${v.chkInfo}.what and ${v.chkInfo}.what~=${v.chkRef}.what then return nil end end end` + (opts.minify ? `;local ${v.lnOk},${v.lnInf}=${v.pcallFn}(${v.dbgInfo},2,"S");if ${v.lnOk} and ${v.lnInf} and ${v.lnInf}.linedefined and ${v.lnInf}.lastlinedefined and ${v.lnInf}.linedefined>0 and ${v.lnInf}.lastlinedefined>${v.lnInf}.linedefined then return nil end` : '') + ` end end;`);
+    }
+    // Optional Roblox PlaceId Lock (encrypted game.PlaceId check)
+    const allowedPlaceIds = opts.placeIdLock
+      ? opts.placeIdLock.split(/[,\s]+/).map(x => Number(x)).filter(x => Number.isFinite(x) && x > 0)
+      : [];
+    if (allowedPlaceIds.length > 0 && !options._isStage2) {
+      const checks = allowedPlaceIds.map(pid => `${v.pidVal}~=${obfNum(pid)}`).join(' and ');
+      bodyParts.push(`local ${v.gmRef}=${v.env}[${encApiKey('game')}];local ${v.pidVal}=(${v.type}(${v.gmRef})==${encApiKey('userdata')} or ${v.type}(${v.gmRef})==${encApiKey('table')})and ${v.gmRef}[${encApiKey('PlaceId')}]or nil;if ${checks} then return nil end;`);
+    }
+    if (opts.antiTiming) {
+      bodyParts.push(`local ${v.osTbl}=${v.env}[${encApiKey('os')}];local ${v.clkFn}=(${v.type}(${v.osTbl})==${encApiKey('table')} and ${v.type}(${v.osTbl}[${encApiKey('clock')}])==${encApiKey('function')})and ${v.osTbl}[${encApiKey('clock')}]or nil;local ${v.t0}=${v.clkFn} and ${v.clkFn}()or 0;`);
+    }
+    // Interleaved payload + decoy chunk reconstruction
+    bodyParts.push(`local ${v.chunkTbl}={${chunkPool.map(c => `"${c}"`).join(',')}};`);
+    bodyParts.push(`local ${v.idxTbl}={${realIndices.map(idx => `${v.floor}(${obfNum(idx)})`).join(',')}};`);
+    bodyParts.push(`local ${v.payloadBuf}={};for ${v.i}=1,#${v.idxTbl} do ${v.payloadBuf}[${v.i}]=${v.chunkTbl}[${v.idxTbl}[${v.i}]] end;`);
+    bodyParts.push(`local ${v.payload}=${v.tconcat}(${v.payloadBuf});`);
+
+    // Decrypt inverse S-Box + emit realistic decoy S-Box
+    bodyParts.push(`local ${v.decoySbox}="${decoySboxStr}";local ${v.sboxRaw}="${invSboxStr}";local ${v.invSboxTbl}={};for ${v.i}=0,255 do ${v.invSboxTbl}[${v.i}]=${v.bxor}(${v.tonumber}(${v.ssub}(${v.sboxRaw},${v.i}*2+1,${v.i}*2+2),16)or 0,(${sboxMask}+${v.i}*3)%256) end;`);
+    bodyParts.push(`if ${v.type}(${v.printFn})~="function" or ${v.type}(${v.pcallFn})~="function" or ${v.type}(${v.sbyte})~="function" or ${v.type}(${v.tconcat})~="function" then return nil end;`);
+
+
+    const stInit = rng.nextInt(100, 220);
+    const stDecode = rng.nextInt(221, 360);
+    const stFeistelB = rng.nextInt(361, 480);
+    const stFeistelF = rng.nextInt(481, 600);
+    const stSbox = rng.nextInt(601, 720);
+    const stDecrypt = rng.nextInt(721, 840);
+    const stVerify = rng.nextInt(841, 930);
+    const stExit = rng.nextInt(931, 999);
+
+    bodyParts.push(`local ${v.alpha}="${alpha}";`);
+    bodyParts.push(`local ${v.vmMat}=${v.tconcat}{${v.alpha},"|",${v.decoySbox},"|",${v.sboxRaw},"|",${v.tconcat}(${v.chunkTbl},"|"),"|",${v.tconcat}(${v.idxTbl},","),"|",${v.tconcat}({${v.opSaltVar},${v.tamperFlag},${rollMul},${rollAdd},${lcgA},${lcgC},${streamMul},${feistelKey1},${feistelKey2},${fbMul},${fbAdd},${permA},${permB},${opSalt1},${opQuadSalt},${aSalt1},${aQuadSalt},${bSalt1},${cSalt1},${numMul},${idxOp},${idxA},${idxB},${idxC},${idxConsts},${idxCode},${idxProtos},${kBias}},",")};`);
+    bodyParts.push(`local ${v.vmChk}=370085;for ${v.i}=1,#${v.vmMat} do ${v.vmChk}=${v.bxor}(${v.vmChk},${v.sbyte}(${v.vmMat},${v.i}));${v.vmChk}=(${v.vmChk}*${chkPrime})%1048576 end;if ${v.vmChk}~=${vmHash >>> 0} then return nil end;`);
+    bodyParts.push(`local ${v.alphaMap}={};for ${v.i}=1,64 do ${v.alphaMap}[${v.sbyte}(${v.alpha},${v.i})]=${v.i}-1 end;`);
+    bodyParts.push(`local ${v.raw}={};local ${v.pad}=${obfNum(padLen)};local ${v.state}=${stInit};local ${v.key}=${masterKey};local ${v.chk}=${chkInit & 0xFFFFF};`);
+
+    const decodeBlock = `if #${v.alpha}~=64 or ${v.type}(${v.payload})~="string" then ${v.tamperFlag}=0 end;` +
+      `local ${v.plen}=#${v.payload};if ${v.plen}%4~=0 then ${v.tamperFlag}=0 end;` +
+      `if ${v.tamperFlag}==${tamperOkVal} then for ${v.i}=1,${v.plen},4 do local ${v.c1}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i})];local ${v.c2}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+1)];local ${v.c3}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+2)];local ${v.c4}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+3)];` +
+      `if not(${v.c1} and ${v.c2} and ${v.c3} and ${v.c4})then ${v.tamperFlag}=0;break end;` +
+      `local ${v.cn}=${v.c1}*262144+${v.c2}*4096+${v.c3}*64+${v.c4};${v.raw}[#${v.raw}+1]=${v.band}(${v.rshift}(${v.cn},16),255);${v.raw}[#${v.raw}+1]=${v.band}(${v.rshift}(${v.cn},8),255);${v.raw}[#${v.raw}+1]=${v.band}(${v.cn},255) end;` +
+      `for ${v.i}=1,${v.pad} do ${v.raw}[#${v.raw}]=nil end end;`;
+
+    const v8UnlayerBlock = `if ${v.tamperFlag}==${tamperOkVal} and #${v.raw}>0 then local ${v.permTmp}={};local ${v.t6}=#${v.raw};for ${v.i}=0,${v.t6}-1 do ${v.permTmp}[${v.i}+1]=${v.raw}[((${v.i}*${permA}+${permB})%${v.t6})+1] end;${v.raw}=${v.permTmp};for ${v.i}=${v.t6},2,-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}-1]*${fbMul}+${fbAdd})%256) end end;`;
+    const feistelBackBlock = v8UnlayerBlock + `if ${v.tamperFlag}==${tamperOkVal} then for ${v.i}=1,#${v.raw}-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}+1]+${feistelKey2})%256) end end;`;
+    const feistelFwdBlock = `if ${v.tamperFlag}==${tamperOkVal} then for ${v.i}=#${v.raw},2,-1 do ${v.raw}[${v.i}]=${v.bxor}(${v.raw}[${v.i}],(${v.raw}[${v.i}-1]+${feistelKey1})%256) end end;`;
+    const sboxBlock = `if ${v.tamperFlag}==${tamperOkVal} then for ${v.i}=1,#${v.raw} do ${v.raw}[${v.i}]=${v.invSboxTbl}[${v.raw}[${v.i}]] end end;`;
+    const decryptBlock = `if ${v.tamperFlag}==${tamperOkVal} then for ${v.i}=1,#${v.raw} do ${v.key}=(${v.key}*${lcgA}+${lcgC})%1048576;local ${v.cm}=${v.band}(${v.bxor}(${v.rshift}(${v.key},12),((${v.i}-1)*${streamMul})),255);` +
+      `local ${v.cv}=${v.bxor}(${v.raw}[${v.i}],${v.cm});${v.raw}[${v.i}]=${v.cv};${v.chk}=${v.bxor}(${v.chk},${v.cv});${v.chk}=(${v.chk}*${chkPrime})%1048576 end end;`;
+
+    if (opts.controlFlowFlattening) {
+      bodyParts.push(`while ${v.state}~=${stExit} do `);
+      bodyParts.push(`if ${v.state}==${stInit} then ${v.state}=${opaqueTrue()} and ${stDecode} or ${stExit};`);
+      bodyParts.push(`elseif ${v.state}==${stDecode} then ${decodeBlock}${v.state}=${stFeistelB};`);
+      bodyParts.push(`elseif ${v.state}==${stFeistelB} then ${feistelBackBlock}${v.state}=${stFeistelF};`);
+      bodyParts.push(`elseif ${v.state}==${stFeistelF} then ${feistelFwdBlock}${v.state}=${stSbox};`);
+      bodyParts.push(`elseif ${v.state}==${stSbox} then ${sboxBlock}${v.state}=${stDecrypt};`);
+      bodyParts.push(`elseif ${v.state}==${stDecrypt} then ${decryptBlock}${v.state}=${stVerify};`);
+      bodyParts.push(`elseif ${v.state}==${stVerify} then `);
+      if (opts.antiTamper) {
+        bodyParts.push(`if ${v.tamperFlag}~=${tamperOkVal} or ${v.chk}~=${checksum >>> 0} then return nil end;`);
+      }
+      bodyParts.push(`${v.state}=${stExit};`);
+      bodyParts.push(`else ${v.state}=${stExit} end end;`);
+    } else {
+      bodyParts.push(decodeBlock + feistelBackBlock + feistelFwdBlock + sboxBlock + decryptBlock);
+      if (opts.antiTamper) {
+        bodyParts.push(`if ${v.tamperFlag}~=${tamperOkVal} or ${v.chk}~=${checksum >>> 0} then return nil end;`);
+      }
+    }
+
+    if (opts.antiTiming) {
+      bodyParts.push(`if ${v.clkFn} and(${v.clkFn}()-${v.t0})>5.0 then return nil end;`);
+    }
+    // Bind dynamic opSalt2 to checksum!
+    bodyParts.push(`local ${v.rtSig}=${opts.antiSpy ? `((${v.type}(${v.pcallFn})=="function" and 17 or 3)+(${v.type}(${v.sbyte})=="function" and 31 or 5)+(${v.type}(${v.tconcat})=="function" and 47 or 7)+(${v.sbyte}("A")==65 and 73 or 11))` : '0'};local ${v.opSalt2Dyn}=${v.bxor}(${v.bxor}(${opSalt2Bound},${v.band}(${v.chk},255)),${v.rtSig});local ${v.aSalt2Dyn}=${v.bxor}(${aSalt2Bound},${v.band}(${v.vmChk},65535));`);
+
+    bodyParts.push(`local ${v.pos}=1;`);
+    bodyParts.push(`local function ${v.ru8}()local ${v.t1}=${v.raw}[${v.pos}];${v.pos}=${v.pos}+1;return ${v.t1} end;`);
+    bodyParts.push(`local function ${v.ru32}()local ${v.b1},${v.b2},${v.b3},${v.b4}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}();return ${v.b1}+${v.b2}*256+${v.b3}*65536+${v.b4}*16777216.0 end;`);
+    bodyParts.push(`local function ${v.unmaskI32}(${v.umVal},${v.umMask})local ${v.ru}=${v.bxor}(${v.umVal},${v.umMask});if ${v.ru}>=2147483648 then return ${v.ru}-4294967296 end;return ${v.ru} end;`);
+    bodyParts.push(`local function ${v.rf64}()local ${v.numK}=${v.ru8}();local ${v.b1},${v.b2},${v.b3},${v.b4},${v.b5},${v.b6},${v.b7},${v.b8}=${v.bxor}(${v.ru8}(),(${v.numK})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*2})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*3})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*4})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*5})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*6})%256),${v.bxor}(${v.ru8}(),(${v.numK}+${numMul*7})%256);` +
+      `local ${v.sign}=(${v.b8}>=128)and -1 or 1;local ${v.exp}=(${v.b8}%128)*16+${v.floor}(${v.b7}/16);` +
+      `local ${v.mant}=((${v.b7}%16)*281474976710656)+(${v.b6}*1099511627776)+(${v.b5}*4294967296)+(${v.b4}*16777216.0)+(${v.b3}*65536)+(${v.b2}*256)+${v.b1};` +
+      `if ${v.exp}==0 then if ${v.mant}==0 then return ${v.sign}*0 else return ${v.sign}*(${v.mant}*(2^-1074)) end elseif ${v.exp}==2047 then return(${v.mant}==0)and(${v.sign}*(1/0))or(0/0) else local ${v.fv}=${v.sign}*((1+${v.mant}/4503599627370496)*(2^(${v.exp}-1023)));if ${v.fv}%1==0 and ${v.fv}>=-2147483648 and ${v.fv}<=2147483647 then return ${v.floor}(${v.fv}) end;return ${v.fv} end end;`);
+
+    if (opts.constantEncryption) {
+      bodyParts.push(`local function ${v.rstr}()local ${v.sl}=${v.ru32}();local ${v.sk}=${v.bxor}(${v.ru8}(),${strSeedXor});local ${v.st}={};for ${v.i}=1,${v.sl} do ${v.st}[${v.i}]=${v.ru8}() end;return{${strMarker},${v.sk},${v.st}} end;`);
+      bodyParts.push(`local function ${v.decStr}(${v.p_cs},${v.t1})local ${v.t2}=${v.p_cs}[${v.t1}];if ${v.t2}==nil then ${v.trapFn}();return "" end;if ${v.type}(${v.t2})=="table" then if ${v.t2}[1]==${strMarker} then local ${v.t3}=${v.t2}[2];local ${v.t4}=${v.t2}[3];local ${v.sOut}="";for ${v.i}=#${v.t4},1,-1 do ${v.sOut}=${v.sOut}..${v.charLut}[${v.bxor}(${v.t4}[${v.i}],(${v.t3}+(${v.i}-1)*${strMul})%256)] end;${v.t2}=${v.sOut};${v.p_cs}[${v.t1}]=${v.t2} elseif ${v.t2}[1]==${strSplitMarker} then local ${v.sOut}="";local ${v.shT}=${v.t2}[2];for ${v.shI}=1,#${v.shT} do local ${v.t3}=${v.shT}[${v.shI}][2];local ${v.t4}=${v.shT}[${v.shI}][3];for ${v.i}=#${v.t4},1,-1 do ${v.sOut}=${v.sOut}..${v.charLut}[${v.bxor}(${v.t4}[${v.i}],(${v.t3}+(${v.i}-1)*${strMul})%256)] end end;${v.t2}=${v.sOut};${v.p_cs}[${v.t1}]=${v.t2} end end;return ${v.t2} end;`);
+    } else {
+      bodyParts.push(`local function ${v.rstr}()local ${v.sl}=${v.ru32}();local ${v.sk}=${v.bxor}(${v.ru8}(),${strSeedXor});local ${v.st}={};for ${v.i}=1,${v.sl} do ${v.st}[${v.sl}-${v.i}+1]=${v.schar}(${v.bxor}(${v.ru8}(),(${v.sk}+(${v.i}-1)*${strMul})%256)) end;return ${v.tconcat}(${v.st}) end;`);
+    }
+
+    bodyParts.push(`local function ${v.rproto}()local ${v.p_np},${v.p_va},${v.p_ms},${v.p_psalt},${v.p_pbias},${v.p_pstride},${v.p_pmod}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru32}(),${v.ru8}(),${v.ru32}();` +
+      `local ${v.p_nc}=${v.ru32}();local ${v.p_cs}={};for ${v.i}=1,${v.p_nc} do local ${v.p_ct}=${v.ru8}();if ${v.p_ct}==${tagNum} then ${v.p_cs}[${v.i}+${kBias}]=${v.rf64}() elseif ${v.p_ct}==${tagStr} then ${v.p_cs}[${v.i}+${kBias}]=${v.rstr}() elseif ${v.p_ct}==${tagStrSplit} then local ${v.shN}=${v.ru8}();local ${v.shT}={};for ${v.shI}=1,${v.shN} do ${v.shT}[${v.shI}]=${v.rstr}() end;${v.p_cs}[${v.i}+${kBias}]={${strSplitMarker},${v.shT}} end end;` +
+      `local ${v.p_nu}=${v.ru32}();local ${v.p_us}={};for ${v.i}=1,${v.p_nu} do ${v.p_us}[${v.i}]={${v.ru8}(),${v.ru8}()} end;` +
+      `local ${v.p_rn}=${v.ru32}();local ${v.p_rs}={};for ${v.i}=1,${v.p_rn} do local ${v.p_rk}=${v.ru32}();${v.p_rs}[${v.p_rk}]=${v.ru8}() end;` +
+      `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};for ${v.i}=1,${v.p_ni} do local ${v.p_it}={};${v.p_it}[${idxOp}]=${v.ru8}();${v.p_it}[${idxA}]=${v.ru32}();${v.p_it}[${idxB}]=${v.ru32}();${v.p_it}[${idxC}]=${v.ru32}();${v.p_cd}[${v.i}]=${v.p_it} end;` +
+      `local ${v.p_npr}=${v.ru32}();local ${v.p_ps}={};for ${v.i}=1,${v.p_npr} do ${v.p_ps}[${v.i}]=${v.rproto}() end;` +
+      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};${v.p_res}[${idxPStride}]=${v.p_pstride};${v.p_res}[${idxPMod}]=${v.p_pmod};${v.p_res}[${idxRSync}]=${v.p_rs};${v.p_res}[${idxDecoyA}]={};${v.p_res}[${idxDecoyB}]=${v.p_ni};return ${v.p_res} end;`);
+
+    // Wrap proto decoding in pcall so structural corruption prints "hell nahhhh"
+    bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then return nil end;`);
+    if (opts.antiDump) { bodyParts.push(`${v.chunkTbl}=nil;${v.idxTbl}=nil;${v.payloadBuf}=nil;${v.payload}=nil;${v.raw}=nil;`); }
+
+    bodyParts.push(`local function ${v.readUp}(${v.uArg})if ${v.uArg}[1]==1 then return ${v.uArg}[2] else return ${v.uArg}[2][${v.uArg}[3]] end end;`);
+    bodyParts.push(`local function ${v.writeUp}(${v.uArg},${v.uVal})if ${v.uArg}[1]==1 then ${v.uArg}[2]=${v.uVal} else ${v.uArg}[2][${v.uArg}[3]]=${v.uVal} end end;`);
+
+    bodyParts.push(`local function ${v.exec}(${v.proto},${v.env},${v.upvals})return function(...)`);
+    bodyParts.push(`local ${v.R}={};${isStackVm ? `local ${v.S}={};local ${v.sp}=0;` : ''}local ${v.args}={};local ${v.narg}=${v.select}("#",...);local ${v.np}=${v.proto}[${idxParams}];local ${v.pSalt}=${v.proto}[${idxPSalt}];local ${v.pBias}=${v.proto}[${idxPBias}];` +
+      (opts.registerPermutation ? `local ${v.pStride}=${v.proto}[${idxPStride}];local ${v.pMod}=${v.proto}[${idxPMod}];local function ${v.rmFn}(${v.rmArg})return(${v.rmArg}*${v.pStride}+${v.pBias})%${v.pMod} end;` : '') +
+      `for ${v.i}=1,${v.np} do ${R(`${v.i}-1`)}=${v.select}(${v.i},...) end;` +
+      `if ${v.proto}[${idxVararg}]==1 then for ${v.i}=${v.np}+1,${v.narg} do ${v.args}[${v.i}-${v.np}]=${v.select}(${v.i},...) end end;` +
+      `local ${v.consts}=${v.proto}[${idxConsts}];local ${v.code}=${v.proto}[${idxCode}];local ${v.protos}=${v.proto}[${idxProtos}];local ${v.rSync}=${v.proto}[${idxRSync}];local ${v.roll}=0;local ${v.pc}=1;local ${v.top}=0;local ${v.openUp}={};` +
+      `local function ${v.closeUp}(${v.cFrom})for ${v.ck},${v.cu} in ${v.pairsFn}(${v.openUp})do if ${v.ck}>=${v.cFrom} then ${v.cu}[1]=1;${v.cu}[2]=${v.R}[${v.cu}[3]];${v.openUp}[${v.ck}]=nil end end end;` +
+      `while ${opaqueTrue()} do local ${v.ins}=${v.code}[${v.pc}];if ${v.type}(${v.ins})~=${encApiKey('table')} then ${v.trapFn}();return end;` +
+      (opts.rollingOpcodes ? `local ${v.rsVal}=${v.rSync}[${v.pc}];if ${v.rsVal} then ${v.roll}=${v.rsVal} end;` : '') +
+      `local ${v.pcMod}=${v.pc}%251;local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${opSalt1}+${v.pcMod}*${v.pcMod}*${opQuadSalt}+${v.opSalt2Dyn}+${v.pSalt}+${v.roll})%256);` +
+      (opts.rollingOpcodes ? `${v.roll}=(${v.roll}*${rollMul}+${v.op}+${rollAdd})%256;` : '') +
+      `local ${v.a}=(${v.ins}[${idxA}]-(${v.pc}*${aSalt1}+${v.pcMod}*${v.pcMod}*${aQuadSalt}+${v.aSalt2Dyn}))%4294967296;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
+      `local ${v.b}=(${v.ins}[${idxB}]-(${v.pc}*${bSalt1}+${bSalt2}))%4294967296;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
+      `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${cSalt1}+${cSalt2}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
+      `${v.pc}=${v.pc}+1;${dispatchCode} end end end;`);
+
+    // Strict Two-Phase Execution Gate: Build & Verify inside pcall (ZERO user code runs yet),
+    // then verify outerOk/outerRes/seal OUTSIDE before executing the script!
+    const hbExpected = ((opSalt2 ^ (aSalt2 & 0xFF) ^ (vmHash & 0xFF) ^ (checksum & 0xFF)) & 0xFF);
+    bodyParts.push(`local ${v.t1}=${v.bxor}(${v.bxor}(${v.bxor}(${v.opSalt2Dyn},${v.band}(${v.aSalt2Dyn},255)),${v.band}(${v.vmChk},255)),${v.band}(${v.chk},255));if ${v.t1}~=${obfNum(hbExpected)} or ${v.tamperFlag}~=${tamperOkVal} or ${v.type}(${v.trapTbl})~="table" or #${v.trapTbl}~=${trapEnc.length} or ${v.type}(${v.trapFn})~="function" or ${v.type}(${v.pairsFn})~="function" or ${v.type}(${v.packFn})~="function" or ${v.type}(${v.unpack})~="function" or ${v.type}(${v.select})~="function" or ${v.type}(${v.tonumber})~="function" or ${v.type}(${v.getmetatable})~="function" or ${v.type}(${v.floor})~="function" or ${v.type}(${v.ssub})~="function" or ${v.type}(${v.schar})~="function" or ${v.type}(${v.band})~="function" or ${v.type}(${v.bxor})~="function" or ${v.type}(${v.lshift})~="function" or ${v.type}(${v.rshift})~="function" or ${v.type}(${v.root})~="table" or ${v.type}(${v.root}[${idxCode}])~="table" or #${v.root}[${idxCode}]==0 then return nil end;`);
+    bodyParts.push(`return{${v.exec}(${v.root},${v.env},{}),${v.pcallFn},${v.packFn},${v.trapFn},${v.t1}};`);
+    const outerTrapExpr = outerTrapMode === 0
+      ? `(${v.outerT}[${v.outerI}]-(${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3))%256`
+      : outerTrapMode === 1
+        ? `(${v.outerT}[${v.outerI}]+(${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3))%256`
+        : `((${outerTrapKey}+(${v.outerI}-1)*${outerTrapMul}+(${v.outerI}-1)*(${v.outerI}-1)*3)-${v.outerT}[${v.outerI}])%256`;
+    bodyParts.push(`end);local ${v.outerEnv}=(getfenv and getfenv(0))or _ENV or _G;if not ${v.outerOk} or ${v.outerEnv}[${decEsc('type')}](${v.outerRes})~=${decEsc('table')} or ${v.outerRes}[5]~=(${hbExpected + 137}-137) then local ${v.outerT}={${outerTrapEncV8.join(',')}};local ${v.outerR}={};for ${v.outerI}=1,#${v.outerT} do ${v.outerR}[${v.outerI}]=${v.outerEnv}[${decEsc('string')}][${decEsc('char')}](${outerTrapExpr}) end;${v.outerEnv}[${decEsc('print')}](${v.outerEnv}[${decEsc('table')}][${decEsc('concat')}](${v.outerR}));return end;local ${v.execOk},${v.execRes}=${v.outerRes}[2](function(...)local ${v.outerA},${v.outerB}=${v.outerRes}[3](${v.outerRes}[1](...));${v.outerA}.n=${v.outerB};return ${v.outerA} end,...);if not ${v.execOk} then ${v.outerRes}[4]();return end;return(${v.outerEnv}[${decEsc('table')}][${decEsc('unpack')}]or ${v.outerEnv}[${decEsc('unpack')}])(${v.execRes},1,${v.execRes}.n or #${v.execRes}) end)(...)`);
+
+    const sep = opts.minify ? '' : '\n';
+    let stage1 = bodyParts.join(sep);
+    if (opts.watermark && !options.doubleVmify) {
+      const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
+      stage1 = `--[[ ${cleanWm} ]]` + (opts.minify ? '' : '\n') + stage1;
+    }
+    if (options.doubleVmify) {
+      let stage2 = obfuscate(stage1, {
+        ...options,
+        doubleVmify: false,
+        _isStage2: true,
+        vmArch: opts.heterogeneousVm ? 'stack' : 'register',
+        watermark: '',
+        seed: (seed ^ 0x5A5A5A5A) >>> 0
+      });
+      if (opts.watermark) {
+        const cleanWm = opts.watermark.replace(/[\r\n]+/g, ' ');
+        stage2 = `--[[ ${cleanWm} ]]` + (opts.minify ? '' : '\n') + stage2;
+      }
+      return stage2;
+    }
+    return stage1;
+  }
+
+  return { obfuscate, tokenize, parse, compileChunk, extractForensicId, bundleModules };
+}));
