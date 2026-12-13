@@ -2315,10 +2315,11 @@ function injectJunkAst(ast, rng) {
     };
 
     if (isOpal) {
-      // Luraph v15 OPAL-inspired balanced profile (fast load + strong VM security)
+      // Luraph v15 OPAL-inspired balanced profile (flat-array fast dispatch + full payload crypto)
       opts.fakeOpcodeCount = Math.min(opts.fakeOpcodeCount, 12);
       opts.decoyPrototypes = Math.min(opts.decoyPrototypes, 1);
       opts.junkAst = false;
+      opts.registerPermutation = false;
       if (options.ephemeralConstants === undefined) opts.ephemeralConstants = false;
     } else if (isOnyx) {
       // Luraph v15 ONYX-inspired maximum hardening profile
@@ -2760,7 +2761,7 @@ function injectJunkAst(ast, rng) {
       }
 
       writeU32(p.code.length);
-      if (opts.vmCompression) {
+      if (opts.vmCompression || isOpal) {
         for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
           const ins = p.code[pc1 - 1];
           const rawOp = pOpMap ? pOpMap[opMap[ins.op]] : opMap[ins.op];
@@ -3566,7 +3567,15 @@ function injectJunkAst(ast, rng) {
       `local ${v.p_ndc}=${v.ru8}();for ${v.i}=1,${v.p_ndc} do ${v.p_cs}[${v.i}*${v.p_cstride}+${kRef('kBias')}+1]=${v.rstr}() end;` +
       `local ${v.p_nu}=${v.ru32}();local ${v.p_us}={};for ${v.i}=1,${v.p_nu} do ${v.p_us}[${v.i}]={${v.ru8}(),${v.ru8}()} end;` +
       `local ${v.p_rn}=${v.ru32}();local ${v.p_rs}={};for ${v.i}=1,${v.p_rn} do local ${v.p_rk}=${v.ru32}();${v.p_rs}[${v.p_rk}]=${v.ru8}() end;` +
-      (opts.vmCompression
+      (isOpal
+        ? `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};local ${v.p_rs}={};local ${v.sOut}={};local ${v.t4}={};for ${v.i}=1,${v.p_ni} do ` +
+          `local ${v.t5}=${v.pos};${v.pos}=${v.t5}+13;local ${v.op}=${v.raw}[${v.t5}]+0;` +
+          (opts.multiIsa ? `${v.op}=${v.t1}[${v.op}];` : '') +
+          `local ${v.a}=${v.raw}[${v.t5}+1]+${v.raw}[${v.t5}+2]*256+${v.raw}[${v.t5}+3]*65536+${v.raw}[${v.t5}+4]*16777216.0;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
+          `local ${v.b}=${v.raw}[${v.t5}+5]+${v.raw}[${v.t5}+6]*256+${v.raw}[${v.t5}+7]*65536+${v.raw}[${v.t5}+8]*16777216.0;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
+          `local ${v.c}=${v.raw}[${v.t5}+9]+${v.raw}[${v.t5}+10]*256+${v.raw}[${v.t5}+11]*65536+${v.raw}[${v.t5}+12]*16777216.0;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
+          `${v.p_cd}[${v.i}]=${v.op};${v.p_rs}[${v.i}]=${v.a};${v.sOut}[${v.i}]=${v.b};${v.t4}[${v.i}]=${v.c} end;`
+        : opts.vmCompression
         ? `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};local ${v.roll}=0;for ${v.i}=1,${v.p_ni} do ` +
           (opts.rollingOpcodes ? `local ${v.rsVal}=${v.p_rs}[${v.i}];if ${v.rsVal} then ${v.roll}=${v.rsVal} end;` : '') +
           `local ${v.t5}=${v.pos};${v.pos}=${v.t5}+13;local ${v.pcMod}=${v.i}%251;local ${v.t6}=${v.pcMod}*${v.pcMod};local ${v.op}=${v.raw}[${v.t5}]+0;local ${v.p_it}={};` +
@@ -3579,7 +3588,7 @@ function injectJunkAst(ast, rng) {
         : `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};for ${v.i}=1,${v.p_ni} do local ${v.t5}=${v.pos};${v.pos}=${v.t5}+13;local ${v.p_it}={};${v.p_it}[${idxOp}]=${v.raw}[${v.t5}]+0;${v.p_it}[${idxA}]=${v.raw}[${v.t5}+1]+${v.raw}[${v.t5}+2]*256+${v.raw}[${v.t5}+3]*65536+${v.raw}[${v.t5}+4]*16777216.0;${v.p_it}[${idxB}]=${v.raw}[${v.t5}+5]+${v.raw}[${v.t5}+6]*256+${v.raw}[${v.t5}+7]*65536+${v.raw}[${v.t5}+8]*16777216.0;${v.p_it}[${idxC}]=${v.raw}[${v.t5}+9]+${v.raw}[${v.t5}+10]*256+${v.raw}[${v.t5}+11]*65536+${v.raw}[${v.t5}+12]*16777216.0;${v.p_cd}[${v.i}]=${v.p_it} end;`
       ) +
       `local ${v.p_npr}=${v.ru32}();local ${v.p_ps}={};for ${v.i}=1,${v.p_npr} do ${v.p_ps}[${v.i}]=${v.rproto}() end;` +
-      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};${v.p_res}[${idxPStride}]=${v.p_pstride};${v.p_res}[${idxPMod}]=${v.p_pmod};${v.p_res}[${idxPCStride}]=${v.p_cstride};${v.p_res}[${idxRSync}]=${v.p_rs};${v.p_res}[${idxDecoyA}]=${opts.multiIsa ? v.t1 : '{}'};${v.p_res}[${idxDecoyB}]=${v.p_ni};return ${v.p_res} end;`);
+      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};${v.p_res}[${idxPStride}]=${v.p_pstride};${v.p_res}[${idxPMod}]=${v.p_pmod};${v.p_res}[${idxPCStride}]=${v.p_cstride};${v.p_res}[${idxRSync}]=${v.p_rs};${v.p_res}[${idxDecoyA}]=${isOpal ? v.sOut : (opts.multiIsa ? v.t1 : '{}')};${v.p_res}[${idxDecoyB}]=${isOpal ? v.t4 : v.p_ni};return ${v.p_res} end;`);
 
     bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then return nil end;`);
     if (opts.antiDump) { bodyParts.push(`${v.chunkTbl}=nil;${v.idxTbl}=nil;${v.payloadBuf}=nil;${v.payload}=nil;${v.raw}=nil;`); }
@@ -3591,7 +3600,7 @@ function injectJunkAst(ast, rng) {
       `local ${v.np}=${v.proto}[${idxParams}];local ${v.pSalt}=${v.proto}[${idxPSalt}];local ${v.pBias}=${v.proto}[${idxPBias}];local ${v.pCStride}=${v.proto}[${idxPCStride}];` +
       (opts.registerPermutation ? `local ${v.pStride}=${v.proto}[${idxPStride}];local ${v.pMod}=${v.proto}[${idxPMod}];` : '') +
       `local ${v.consts}=${v.proto}[${idxConsts}];local ${v.code}=${v.proto}[${idxCode}];local ${v.protos}=${v.proto}[${idxProtos}];local ${v.rSync}=${v.proto}[${idxRSync}];` +
-      (opts.multiIsa ? `local ${v.shT}=${v.proto}[${idxDecoyA}];` : '') +
+      ((opts.multiIsa || isOpal) ? `local ${v.shT}=${v.proto}[${idxDecoyA}];` : '') +
       `local ${v.b1},${v.b2},${v.b3}=${kRef('opSalt1')},${kRef('opQuadSalt')},${kRef('opSalt2Dyn')};` +
       `local ${v.b4},${v.b5},${v.b6},${v.b7}=${kRef('aSalt1')},${kRef('aQuadSalt')},${kRef('aSalt2Dyn')},${kRef('aRollMul')};` +
       `local ${v.b8},${v.c1},${v.c2},${v.c3}=${kRef('bSalt1')},${kRef('bQuadSalt')},${kRef('bSalt2Dyn')},${kRef('bRollMul')};` +
@@ -3603,16 +3612,19 @@ function injectJunkAst(ast, rng) {
       `if ${v.proto}[${idxVararg}]==1 then for ${v.i}=${v.np}+1,${v.narg} do ${v.args}[${v.i}-${v.np}]=${v.select}(${v.i},...) end end;` +
       `local ${v.roll}=0;local ${v.pc}=1;local ${v.top}=0;local ${v.openUp}={};` +
       `local function ${v.closeUp}(${v.cFrom})for ${v.ck},${v.cu} in ${v.pairsFn}(${v.openUp})do if ${v.ck}>=${v.cFrom} then ${v.cu}[1]=1;${v.cu}[2]=${v.R}[${v.cu}[3]];${v.openUp}[${v.ck}]=nil end end end;` +
-      `while true do local ${v.ins}=${v.code}[${v.pc}];if not ${v.ins} then ${v.trapFn}();return end;` +
-      (opts.rollingOpcodes ? `local ${v.rsVal}=${v.rSync}[${v.pc}];if ${v.rsVal} then ${v.roll}=${v.rsVal} end;` : '') +
-      `local ${v.pcMod}=${v.pc}%251;local ${v.t6}=${v.pcMod}*${v.pcMod};` +
-      `local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${v.b1}+${v.t6}*${v.b2}+${v.b3}+${v.pSalt}+${v.roll})%256);` +
-      `local ${v.a}=(${v.ins}[${idxA}]-(${v.pc}*${v.b4}+${v.t6}*${v.b5}+${v.b6}+${v.roll}*${v.b7}))%4294967296;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
-      `local ${v.b}=(${v.ins}[${idxB}]-(${v.pc}*${v.b8}+${v.t6}*${v.c1}+${v.c2}+${v.roll}*${v.c3}))%4294967296;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
-      `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${v.c4}+${v.t6}*${v.sl}+${v.sk}+${v.roll}*${v.sPrev}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
-      (opts.rollingOpcodes ? `${v.roll}=(${v.roll}*${v.shN}+${v.op}+${v.shI})%256;` : '') +
-      (opts.multiIsa ? `${v.op}=${v.shT}[${v.op}];` : '') +
-      `${v.pc}=${v.pc}+1;${dispatchCode} end end end;`);
+      (isOpal
+        ? `local ${v.t4}=${v.proto}[${idxDecoyB}];while true do local ${v.op}=${v.code}[${v.pc}];if not ${v.op} then ${v.trapFn}();return end;local ${v.a}=${v.rSync}[${v.pc}];local ${v.b}=${v.shT}[${v.pc}];local ${v.c}=${v.t4}[${v.pc}];${v.pc}=${v.pc}+1;${dispatchCode} end end end;`
+        : `while true do local ${v.ins}=${v.code}[${v.pc}];if not ${v.ins} then ${v.trapFn}();return end;` +
+          (opts.rollingOpcodes ? `local ${v.rsVal}=${v.rSync}[${v.pc}];if ${v.rsVal} then ${v.roll}=${v.rsVal} end;` : '') +
+          `local ${v.pcMod}=${v.pc}%251;local ${v.t6}=${v.pcMod}*${v.pcMod};` +
+          `local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${v.b1}+${v.t6}*${v.b2}+${v.b3}+${v.pSalt}+${v.roll})%256);` +
+          `local ${v.a}=(${v.ins}[${idxA}]-(${v.pc}*${v.b4}+${v.t6}*${v.b5}+${v.b6}+${v.roll}*${v.b7}))%4294967296;if ${v.a}>=2147483648 then ${v.a}=${v.a}-4294967296 end;` +
+          `local ${v.b}=(${v.ins}[${idxB}]-(${v.pc}*${v.b8}+${v.t6}*${v.c1}+${v.c2}+${v.roll}*${v.c3}))%4294967296;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
+          `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${v.c4}+${v.t6}*${v.sl}+${v.sk}+${v.roll}*${v.sPrev}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
+          (opts.rollingOpcodes ? `${v.roll}=(${v.roll}*${v.shN}+${v.op}+${v.shI})%256;` : '') +
+          (opts.multiIsa ? `${v.op}=${v.shT}[${v.op}];` : '') +
+          `${v.pc}=${v.pc}+1;${dispatchCode} end end end;`
+      ));
 
     // Strict Two-Phase Execution Gate with full 4-salt cryptographic seal
     const hbExpected = ((opSalt2 ^ (aSalt2 & 0xFF) ^ (bSalt2 & 0xFF) ^ (cSalt2 & 0xFF) ^ (vmHash & 0xFF) ^ (checksum & 0xFF)) & 0xFF);
