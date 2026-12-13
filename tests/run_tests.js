@@ -60,7 +60,45 @@ const tests = [
       print(fib(7), sumAll(5)(1, 2, 3), obj(5))
     `,
     opts: { identStyle: 'underscore', decoyPrototypes: 4, fakeOpcodeCount: 32, tamperMessage: 'yakalandin' }
-  }
+  },
+  {
+    name: 'Luraph v15 Macros (LPH_OBFUSCATED dead-branch, LPH_ENCSTR, LPH_ENCNUM, LPH_OPAQUE, LPH_LINE, LPH_JIT) + OPAL profile',
+    code: `
+      if not LPH_OBFUSCATED then
+        LPH_ENCSTR = function(s) return s end
+        LPH_ENCNUM = function(n) return n end
+        LPH_OPAQUE = function(b) return b end
+        LPH_JIT = function(f) return f end
+        error("DEAD_BRANCH_SHOULD_BE_ELIMINATED")
+      end
+      local secret = LPH_ENCSTR("Kadre_Luraph_OK")
+      local num = LPH_ENCNUM(1337)
+      local flt = LPH_ENCNUM(3.5)
+      local okTrue = LPH_OPAQUE(true)
+      local okFalse = LPH_OPAQUE(false)
+      local ln = LPH_LINE
+      local fastFn = LPH_JIT(function(x) return x * 2 end)
+      assert(secret == "Kadre_Luraph_OK", "LPH_ENCSTR failed")
+      assert(num == 1337, "LPH_ENCNUM int failed")
+      assert(math.abs(flt - 3.5) < 1e-6, "LPH_ENCNUM float failed")
+      assert(okTrue == true, "LPH_OPAQUE(true) failed")
+      assert(okFalse == false, "LPH_OPAQUE(false) failed")
+      assert(type(ln) == "number" and ln > 0, "LPH_LINE failed")
+      assert(fastFn(21) == 42, "LPH_JIT failed")
+      print("LURAPH_MACROS_PASS:" .. secret .. ":" .. tostring(num))
+    `,
+    opts: { vmProfile: 'opal', enableMacros: true, seed: 424242 }
+  },
+  {
+    name: 'Luraph ONYX Maximum Hardening Profile + AEGIS_* aliases',
+    code: `
+      local s = AEGIS_ENCSTR("OnyxShield")
+      local n = AEGIS_ENCNUM(2026)
+      assert(s == "OnyxShield" and n == 2026 and AEGIS_OPAQUE(true) and not AEGIS_OPAQUE(false))
+      print("ONYX_PROFILE_PASS:" .. s .. ":" .. tostring(n))
+    `,
+    opts: { vmProfile: 'onyx', enableMacros: true, seed: 987654 }
+  },
 ];
 
 let passed = 0;
