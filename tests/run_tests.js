@@ -99,6 +99,21 @@ const tests = [
     `,
     opts: { vmProfile: 'onyx', enableMacros: true, seed: 987654 }
   },
+  {
+    name: 'Runtime-Keyed Function Encryption (AEGIS_ENCFUNC/LPH_ENCFUNC) + LZ77 Compression + Per-Function Multi-ISA',
+    code: `
+      local function makeVault(k)
+        return AEGIS_ENCFUNC(function(x)
+          local secret = "AEGIS_VAULT_SECRET"
+          return secret .. ":" .. tostring(x + 1337)
+        end, "COMPILE_ONLY_SECRET_KEY", k)
+      end
+      local fn = makeVault("COMPILE_ONLY_SECRET_KEY")
+      local fn2 = LPH_ENCFUNC(function(y) return "LPH:" .. tostring(y * 3) end, "LPH_KEY", "LPH_KEY")
+      print(fn(10), fn2(7))
+    `,
+    opts: { vmProfile: 'onyx', enableMacros: true, vmCompression: true, multiIsa: true, seed: 20261215 }
+  },
 ];
 
 let passed = 0;
@@ -116,6 +131,10 @@ for (const t of tests) {
   }
   if (t.opts.watermark) {
     assert(obf1.startsWith('--[[ V7 Fortress ]]'), `${t.name}: expected watermark`);
+  }
+  if (t.code.includes('COMPILE_ONLY_SECRET_KEY')) {
+    assert(!obf1.includes('COMPILE_ONLY_SECRET_KEY'), `${t.name}: compile key leaked in VM1`);
+    assert(!obf1.includes('AEGIS_VAULT_SECRET'), `${t.name}: encrypted function string leaked in VM1`);
   }
 
   const obf2 = obfuscate(t.code, Object.assign({ seed: 20261211, doubleVmify: true }, t.opts));
