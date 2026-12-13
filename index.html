@@ -1766,7 +1766,341 @@
   // =========================================================================
   // V9 SOVEREIGN HELPERS: Junk AST, Forensic Watermark, Multi-File Bundler
   // =========================================================================
-  function injectJunkAst(ast, rng) {
+  
+  // =========================================================================
+  // LURAPH v14/v15-INSPIRED COMPILE-TIME MACRO & DEAD-BRANCH OPTIMIZER PASS
+  // Supports both LPH_* and AEGIS_* macros:
+  //   - LPH_OBFUSCATED / AEGIS_OBFUSCATED (compile-time true + dead-branch elimination)
+  //   - LPH_LINE / AEGIS_LINE (compile-time source line constant)
+  //   - LPH_ENCSTR / LPH_STRENC / AEGIS_ENCSTR (per-callsite algebraic string cipher)
+  //   - LPH_ENCNUM / LPH_NUMENC / AEGIS_ENCNUM (MBA / multi-term number encryption)
+  //   - LPH_OPAQUE(true|false) / AEGIS_OPAQUE (mathematically guaranteed opaque predicate)
+  //   - LPH_NO_VIRTUALIZE / LPH_JIT / LPH_JIT_MAX / AEGIS_JIT (unwrap hints)
+  //   - LPH_ATTRIBUTES / LPH_PRESET (compile-time attribute no-op stripping)
+  // =========================================================================
+  function applyLuraphMacros(ast, rng, macroStats) {
+    if (!ast || !Array.isArray(ast.body)) return;
+
+    function makeOpaquePredicate(truthValue) {
+      const k = rng.nextInt(13, 997);
+      const c = rng.nextInt(7, 193);
+      if (truthValue) {
+        // ((k * (k + 1)) % 2 == 0) -> always true for all integers k
+        return {
+          type: 'BinExpr', op: '==',
+          left: {
+            type: 'BinExpr', op: '%',
+            left: {
+              type: 'BinExpr', op: '*',
+              left: { type: 'Number', value: k },
+              right: { type: 'BinExpr', op: '+', left: { type: 'Number', value: k }, right: { type: 'Number', value: 1 } }
+            },
+            right: { type: 'Number', value: 2 }
+          },
+          right: { type: 'Number', value: 0 }
+        };
+      } else {
+        // ((k * k + c) < 0) -> always false for positive c
+        return {
+          type: 'BinExpr', op: '<',
+          left: {
+            type: 'BinExpr', op: '+',
+            left: { type: 'BinExpr', op: '*', left: { type: 'Number', value: k }, right: { type: 'Number', value: k } },
+            right: { type: 'Number', value: c }
+          },
+          right: { type: 'Number', value: 0 }
+        };
+      }
+    }
+
+    function makeEncryptedNumber(numVal) {
+      if (typeof numVal !== 'number' || !Number.isFinite(numVal)) {
+        return { type: 'Number', value: numVal };
+      }
+      if (Number.isInteger(numVal) && Math.abs(numVal) <= 1e9) {
+        // Multi-term algebraic split: (a * b + c) - d == numVal
+        const a = rng.nextInt(11, 251);
+        const b = rng.nextInt(13, 257);
+        const d = rng.nextInt(100, 9999);
+        const c = numVal + d - (a * b);
+        return {
+          type: 'BinExpr', op: '-',
+          left: {
+            type: 'BinExpr', op: '+',
+            left: { type: 'BinExpr', op: '*', left: { type: 'Number', value: a }, right: { type: 'Number', value: b } },
+            right: { type: 'Number', value: c }
+          },
+          right: { type: 'Number', value: d }
+        };
+      }
+      // Floating-point exact split: (numVal + salt) - salt
+      const salt = rng.nextInt(17, 4096) + 0.25;
+      return {
+        type: 'BinExpr', op: '-',
+        left: { type: 'Number', value: numVal + salt },
+        right: { type: 'Number', value: salt }
+      };
+    }
+
+    function makeEncryptedString(strVal) {
+      if (typeof strVal !== 'string' || strVal.length === 0) {
+        return { type: 'String', value: '' };
+      }
+      // Encode each byte as ((encByte - offset) % 256) via string.char(...)
+      const args = [];
+      const baseSalt = rng.nextInt(19, 211);
+      const stepMul = rng.nextInt(3, 31);
+      for (let i = 0; i < strVal.length; i++) {
+        const b = strVal.charCodeAt(i) & 0xFF;
+        const mask = (baseSalt + (i + 1) * stepMul) & 0xFF;
+        const enc = (b + mask) % 256;
+        // Runtime expression: ((enc - mask + 256) % 256)
+        args.push({
+          type: 'BinExpr', op: '%',
+          left: {
+            type: 'BinExpr', op: '+',
+            left: {
+              type: 'BinExpr', op: '-',
+              left: { type: 'Number', value: enc },
+              right: { type: 'Number', value: mask }
+            },
+            right: { type: 'Number', value: 256 }
+          },
+          right: { type: 'Number', value: 256 }
+        });
+      }
+      return {
+        type: 'CallExpr',
+        callee: {
+          type: 'MemberExpr',
+          object: { type: 'Ident', name: 'string' },
+          prop: 'char'
+        },
+        args
+      };
+    }
+
+    function evalStaticBool(expr) {
+      if (!expr) return null;
+      if (expr.type === 'Bool') return expr.value;
+      if (expr.type === 'ParenExpr') return evalStaticBool(expr.expr);
+      if (expr.type === 'UnaryExpr' && expr.op === 'not') {
+        const inner = evalStaticBool(expr.arg);
+        return inner === null ? null : !inner;
+      }
+      if (expr.type === 'BinExpr') {
+        if (expr.op === '==') {
+          const l = evalStaticBool(expr.left);
+          const r = evalStaticBool(expr.right);
+          if (l !== null && r !== null) return l === r;
+        } else if (expr.op === '~=') {
+          const l = evalStaticBool(expr.left);
+          const r = evalStaticBool(expr.right);
+          if (l !== null && r !== null) return l !== r;
+        }
+      }
+      return null;
+    }
+
+    function extractNumericLiteral(expr) {
+      if (!expr) return null;
+      if (expr.type === 'Number') return expr.value;
+      if (expr.type === 'ParenExpr') return extractNumericLiteral(expr.expr);
+      if (expr.type === 'UnaryExpr' && expr.op === '-') {
+        const inner = extractNumericLiteral(expr.arg);
+        return inner === null ? null : -inner;
+      }
+      return null;
+    }
+
+    function transformExpr(node) {
+      if (!node || typeof node !== 'object') return node;
+
+      // Identifier macros: LPH_OBFUSCATED / AEGIS_OBFUSCATED, LPH_LINE / AEGIS_LINE
+      if (node.type === 'Ident') {
+        if (node.name === 'LPH_OBFUSCATED' || node.name === 'AEGIS_OBFUSCATED') {
+          macroStats.obfuscatedFlags++;
+          return { type: 'Bool', value: true, line: node.line };
+        }
+        if (node.name === 'LPH_LINE' || node.name === 'AEGIS_LINE') {
+          macroStats.lineMacros++;
+          return { type: 'Number', value: node.line || 1, line: node.line };
+        }
+        return node;
+      }
+
+      // Call macros: LPH_ENCSTR, LPH_ENCNUM, LPH_OPAQUE, LPH_NO_VIRTUALIZE, LPH_JIT, etc.
+      if (node.type === 'CallExpr' && node.callee && node.callee.type === 'Ident') {
+        const fn = node.callee.name;
+        const args = (node.args || []).map(transformExpr);
+
+        if ((fn === 'LPH_ENCSTR' || fn === 'LPH_STRENC' || fn === 'AEGIS_ENCSTR') && args.length >= 1 && args[0].type === 'String') {
+          macroStats.encStrings++;
+          return makeEncryptedString(args[0].value);
+        }
+        if ((fn === 'LPH_ENCNUM' || fn === 'LPH_NUMENC' || fn === 'AEGIS_ENCNUM') && args.length >= 1) {
+          const numVal = extractNumericLiteral(args[0]);
+          if (numVal !== null) {
+            macroStats.encNumbers++;
+            return makeEncryptedNumber(numVal);
+          }
+        }
+        if ((fn === 'LPH_OPAQUE' || fn === 'AEGIS_OPAQUE') && args.length >= 1) {
+          const bVal = evalStaticBool(args[0]);
+          if (bVal !== null) {
+            macroStats.opaquePredicates++;
+            return makeOpaquePredicate(bVal);
+          }
+        }
+        if (
+          fn === 'LPH_NO_VIRTUALIZE' || fn === 'LPH_JIT' || fn === 'LPH_JIT_MAX' ||
+          fn === 'AEGIS_NO_VIRTUALIZE' || fn === 'AEGIS_JIT'
+        ) {
+          macroStats.unwrappedHints++;
+          return args[0] || { type: 'Nil' };
+        }
+        if (fn === 'LPH_ASSUME' || fn === 'AEGIS_ASSUME') {
+          macroStats.unwrappedHints++;
+          return args[0] || { type: 'Nil' };
+        }
+        node.args = args;
+        return node;
+      }
+
+      // Recurse into sub-expressions
+      if (node.type === 'CallExpr') {
+        node.callee = transformExpr(node.callee);
+        node.args = (node.args || []).map(transformExpr);
+      } else if (node.type === 'MethodCallExpr') {
+        node.object = transformExpr(node.object);
+        node.args = (node.args || []).map(transformExpr);
+      } else if (node.type === 'BinExpr') {
+        node.left = transformExpr(node.left);
+        node.right = transformExpr(node.right);
+        // Compile-time fold: true and X -> X; false or X -> X
+        if (node.op === 'and' && node.left && node.left.type === 'Bool' && node.left.value === true) {
+          return node.right;
+        }
+        if (node.op === 'or' && node.left && node.left.type === 'Bool' && node.left.value === false) {
+          return node.right;
+        }
+      } else if (node.type === 'UnaryExpr') {
+        node.arg = transformExpr(node.arg);
+      } else if (node.type === 'ParenExpr') {
+        node.expr = transformExpr(node.expr);
+      } else if (node.type === 'IndexExpr') {
+        node.object = transformExpr(node.object);
+        node.index = transformExpr(node.index);
+      } else if (node.type === 'MemberExpr') {
+        node.object = transformExpr(node.object);
+      } else if (node.type === 'TableExpr') {
+        for (const f of (node.fields || [])) {
+          if (f.key) f.key = transformExpr(f.key);
+          if (f.value) f.value = transformExpr(f.value);
+        }
+      } else if (node.type === 'FunctionExpr') {
+        node.body = transformBlock(node.body);
+      } else if (node.type === 'IfExpr') {
+        node.cond = transformExpr(node.cond);
+        node.thenExpr = transformExpr(node.thenExpr);
+        for (const el of (node.elseifs || [])) {
+          el.cond = transformExpr(el.cond);
+          el.expr = transformExpr(el.expr);
+        }
+        node.elseExpr = transformExpr(node.elseExpr);
+      }
+      return node;
+    }
+
+    function transformBlock(stmts) {
+      if (!Array.isArray(stmts)) return stmts;
+      const out = [];
+      for (const st of stmts) {
+        if (!st) continue;
+        // Strip LPH_ATTRIBUTES(...) / AEGIS_ATTRIBUTES(...) statement calls cleanly
+        if (
+          st.type === 'ExprStmt' && st.expr && st.expr.type === 'CallExpr' &&
+          st.expr.callee && st.expr.callee.type === 'Ident' &&
+          (st.expr.callee.name === 'LPH_ATTRIBUTES' || st.expr.callee.name === 'AEGIS_ATTRIBUTES')
+        ) {
+          macroStats.unwrappedHints++;
+          continue;
+        }
+        if (st.type === 'IfStmt') {
+          let handledStatic = false;
+          const keptClauses = [];
+          let resolvedElse = st.elseBody ? transformBlock(st.elseBody) : null;
+          for (const cl of (st.clauses || [])) {
+            cl.cond = transformExpr(cl.cond);
+            const staticVal = evalStaticBool(cl.cond);
+            if (staticVal === false) {
+              // Dead branch eliminated! (e.g. `if not LPH_OBFUSCATED then ... end`)
+              macroStats.deadBranchesEliminated++;
+              continue;
+            }
+            cl.body = transformBlock(cl.body);
+            if (staticVal === true && keptClauses.length === 0) {
+              // Always-taken first clause -> emit DoStmt, drop subsequent unreachable clauses
+              macroStats.deadBranchesEliminated++;
+              out.push({ type: 'DoStmt', body: cl.body, line: st.line });
+              handledStatic = true;
+              break;
+            }
+            keptClauses.push(cl);
+          }
+          if (!handledStatic) {
+            if (keptClauses.length === 0) {
+              if (resolvedElse && resolvedElse.length > 0) {
+                out.push({ type: 'DoStmt', body: resolvedElse, line: st.line });
+              }
+            } else {
+              st.clauses = keptClauses;
+              st.elseBody = resolvedElse;
+              out.push(st);
+            }
+          }
+          continue;
+        }
+        if (st.type === 'LocalStmt') {
+          st.init = (st.init || []).map(transformExpr);
+        } else if (st.type === 'AssignStmt') {
+          st.targets = (st.targets || []).map(transformExpr);
+          st.values = (st.values || []).map(transformExpr);
+        } else if (st.type === 'CompoundAssignStmt') {
+          st.target = transformExpr(st.target);
+          st.value = transformExpr(st.value);
+        } else if (st.type === 'ExprStmt') {
+          st.expr = transformExpr(st.expr);
+        } else if (st.type === 'ReturnStmt') {
+          st.values = (st.values || []).map(transformExpr);
+        } else if (st.type === 'DoStmt') {
+          st.body = transformBlock(st.body);
+        } else if (st.type === 'WhileStmt') {
+          st.cond = transformExpr(st.cond);
+          st.body = transformBlock(st.body);
+        } else if (st.type === 'RepeatStmt') {
+          st.body = transformBlock(st.body);
+          st.cond = transformExpr(st.cond);
+        } else if (st.type === 'NumericForStmt') {
+          st.start = transformExpr(st.start);
+          st.stop = transformExpr(st.stop);
+          if (st.step) st.step = transformExpr(st.step);
+          st.body = transformBlock(st.body);
+        } else if (st.type === 'GenericForStmt') {
+          st.iters = (st.iters || []).map(transformExpr);
+          st.body = transformBlock(st.body);
+        } else if (st.type === 'LocalFuncStmt') {
+          st.body = transformBlock(st.body);
+        }
+        out.push(st);
+      }
+      return out;
+    }
+
+    ast.body = transformBlock(ast.body);
+  }
+
+function injectJunkAst(ast, rng) {
     if (!ast || !Array.isArray(ast.body)) return;
     function makeOpaqueFalseIf(seedIdx) {
       const a = rng.nextInt(17, 199);
@@ -1945,7 +2279,12 @@
       return s;
     }
     const isInnerFast = Boolean(options.doubleVmify && !options._isStage2);
+    const vmProfile = (options.vmProfile === 'opal' || options.vmProfile === 'onyx') ? options.vmProfile : 'custom';
+    const isOpal = vmProfile === 'opal';
+    const isOnyx = vmProfile === 'onyx';
     const opts = {
+      vmProfile,
+      enableMacros: options.enableMacros !== false,
       controlFlowFlattening: options.controlFlowFlattening !== false,
       constantEncryption: options.constantEncryption !== false,
       antiTamper: options.antiTamper !== false,
@@ -1978,8 +2317,29 @@
       loadingNotice: options.loadingNotice !== undefined ? Boolean(options.loadingNotice) : Boolean(options.doubleVmify)
     };
 
+    if (isOpal) {
+      // Luraph v15 OPAL-inspired balanced profile (fast load + strong VM security)
+      opts.fakeOpcodeCount = Math.min(opts.fakeOpcodeCount, 12);
+      opts.decoyPrototypes = Math.min(opts.decoyPrototypes, 1);
+      opts.junkAst = false;
+    } else if (isOnyx) {
+      // Luraph v15 ONYX-inspired maximum hardening profile
+      opts.fakeOpcodeCount = Math.max(opts.fakeOpcodeCount, 40);
+      opts.decoyPrototypes = Math.max(opts.decoyPrototypes, 4);
+      opts.controlFlowFlattening = true;
+      opts.mbaNumbers = true;
+      opts.rollingOpcodes = true;
+      opts.registerPermutation = true;
+      opts.stringSplitting = true;
+      opts.junkAst = true;
+    }
+
     const tokens = tokenize(source);
     const ast = parse(tokens);
+    const macroStats = { obfuscatedFlags: 0, lineMacros: 0, encStrings: 0, encNumbers: 0, opaquePredicates: 0, unwrappedHints: 0, deadBranchesEliminated: 0 };
+    if (opts.enableMacros && !options._isStage2) {
+      applyLuraphMacros(ast, rng, macroStats);
+    }
     if (opts.junkAst && !options._isStage2) {
       injectJunkAst(ast, rng);
     }
@@ -3203,8 +3563,7 @@
 
   return { obfuscate, tokenize, parse, compileChunk, extractForensicId, bundleModules };
 }));
-
-</script>
+  </script>
   <script>
 (function () {
     const PRESETS = {
