@@ -1880,6 +1880,300 @@
       };
     }
 
+    function strToUtf8(s) {
+      const out = [];
+      for (let i = 0; i < s.length; i++) {
+        let cp = s.charCodeAt(i);
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {
+          const lo = s.charCodeAt(++i);
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        }
+        if (cp < 0x80) out.push(cp);
+        else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+        else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+        else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      }
+      return out;
+    }
+
+    function makeKeyedEncryptedFunction(fnExpr, keyStr, runtimeKeyExpr) {
+      // Polynomial hash mod 65521 (exact in Lua 5.1 / 5.3 / Luau doubles & ints)
+      const kb = strToUtf8(keyStr);
+      let keyHash = 17;
+      for (let i = 0; i < kb.length; i++) {
+        keyHash = (keyHash * 31 + kb[i]) % 65521;
+      }
+
+      const uid = rng.nextInt(10000, 999999);
+      const vIn = `__ef_in_${uid}`;
+      const vKey = `__ef_k_${uid}`;
+      const vStr = `__ef_s_${uid}`;
+      const vIdx = `__ef_i_${uid}`;
+      const vDs = `__ef_ds_${uid}`;
+      const vTbl = `__ef_t_${uid}`;
+      const vSalt = `__ef_sl_${uid}`;
+      const vStep = `__ef_st_${uid}`;
+      const vOut = `__ef_r_${uid}`;
+
+      function encStrExpr(val) {
+        if (typeof val !== 'string' || val.length === 0) {
+          return { type: 'String', value: '' };
+        }
+        const raw = strToUtf8(val);
+        const salt = rng.nextInt(13, 239);
+        const step = rng.nextInt(3, 47);
+        const fields = [];
+        for (let i = 0; i < raw.length; i++) {
+          const mask = (keyHash + (i + 1) * step + salt) % 256;
+          const enc = (raw[i] + mask) % 256;
+          fields.push({ kind: 'array', val: { type: 'Number', value: enc } });
+        }
+        return {
+          type: 'CallExpr',
+          callee: { type: 'Ident', name: vDs },
+          args: [
+            { type: 'TableExpr', fields },
+            { type: 'Number', value: salt },
+            { type: 'Number', value: step }
+          ]
+        };
+      }
+
+      function encNumExpr(val) {
+        if (typeof val !== 'number' || !Number.isFinite(val)) {
+          return { type: 'Number', value: val };
+        }
+        if (Number.isInteger(val) && Math.abs(val) <= 1e9) {
+          const mult = rng.nextInt(3, 19);
+          const off = val + keyHash * mult;
+          return {
+            type: 'BinExpr', op: '-',
+            left: { type: 'Number', value: off },
+            right: {
+              type: 'BinExpr', op: '*',
+              left: { type: 'Ident', name: vKey },
+              right: { type: 'Number', value: mult }
+            }
+          };
+        }
+        return {
+          type: 'BinExpr', op: '-',
+          left: { type: 'Number', value: val + keyHash },
+          right: { type: 'Ident', name: vKey }
+        };
+      }
+
+      function walkExpr(n) {
+        if (!n || typeof n !== 'object') return n;
+        if (n.type === 'String') return encStrExpr(n.value);
+        if (n.type === 'Number') return encNumExpr(n.value);
+        if (n.type === 'CallExpr') {
+          n.callee = walkExpr(n.callee);
+          n.args = (n.args || []).map(walkExpr);
+        } else if (n.type === 'MethodCallExpr') {
+          n.object = walkExpr(n.object);
+          n.args = (n.args || []).map(walkExpr);
+        } else if (n.type === 'BinExpr') {
+          n.left = walkExpr(n.left);
+          n.right = walkExpr(n.right);
+        } else if (n.type === 'UnaryExpr') {
+          n.arg = walkExpr(n.arg);
+        } else if (n.type === 'ParenExpr') {
+          n.expr = walkExpr(n.expr);
+        } else if (n.type === 'IndexExpr') {
+          n.object = walkExpr(n.object);
+          n.index = walkExpr(n.index);
+        } else if (n.type === 'MemberExpr') {
+          n.object = walkExpr(n.object);
+        } else if (n.type === 'TableExpr') {
+          for (const f of (n.fields || [])) {
+            if (f.key) f.key = walkExpr(f.key);
+            if (f.val) f.val = walkExpr(f.val); if (f.value) f.value = walkExpr(f.value);
+          }
+        } else if (n.type === 'FunctionExpr') {
+          n.body = walkBlock(n.body);
+        } else if (n.type === 'IfExpr') {
+          n.cond = walkExpr(n.cond);
+          n.thenExpr = walkExpr(n.thenExpr);
+          for (const el of (n.elseifs || [])) {
+            el.cond = walkExpr(el.cond);
+            el.expr = walkExpr(el.expr);
+          }
+          n.elseExpr = walkExpr(n.elseExpr);
+        }
+        return n;
+      }
+
+      function walkBlock(stmts) {
+        if (!Array.isArray(stmts)) return stmts;
+        for (const st of stmts) {
+          if (!st) continue;
+          if (st.type === 'LocalStmt') {
+            st.init = (st.init || []).map(walkExpr);
+          } else if (st.type === 'AssignStmt') {
+            st.targets = (st.targets || []).map(walkExpr);
+            st.values = (st.values || []).map(walkExpr);
+          } else if (st.type === 'CompoundAssignStmt') {
+            st.target = walkExpr(st.target);
+            st.value = walkExpr(st.value);
+          } else if (st.type === 'ExprStmt') {
+            st.expr = walkExpr(st.expr);
+          } else if (st.type === 'ReturnStmt') {
+            st.values = (st.values || []).map(walkExpr);
+          } else if (st.type === 'DoStmt') {
+            st.body = walkBlock(st.body);
+          } else if (st.type === 'IfStmt') {
+            for (const cl of (st.clauses || [])) {
+              cl.cond = walkExpr(cl.cond);
+              cl.body = walkBlock(cl.body);
+            }
+            if (st.elseBody) st.elseBody = walkBlock(st.elseBody);
+          } else if (st.type === 'WhileStmt') {
+            st.cond = walkExpr(st.cond);
+            st.body = walkBlock(st.body);
+          } else if (st.type === 'RepeatStmt') {
+            st.body = walkBlock(st.body);
+            st.cond = walkExpr(st.cond);
+          } else if (st.type === 'NumericForStmt') {
+            st.start = walkExpr(st.start);
+            if (st.limit) st.limit = walkExpr(st.limit);
+            if (st.step) st.step = walkExpr(st.step);
+            st.body = walkBlock(st.body);
+          } else if (st.type === 'GenericForStmt') {
+            st.iters = (st.iters || []).map(walkExpr);
+            st.body = walkBlock(st.body);
+          } else if (st.type === 'LocalFuncStmt' || st.type === 'FuncStmt') {
+            if (st.func && st.func.body) st.func.body = walkBlock(st.func.body);
+            else if (st.body) st.body = walkBlock(st.body);
+          }
+        }
+        return stmts;
+      }
+
+      fnExpr.body = walkBlock(fnExpr.body);
+
+      // Build runtime IIFE that hashes runtimeKeyExpr (keyStr is completely stripped!)
+      const iifeBody = [
+        { type: 'LocalStmt', names: [vKey], init: [{ type: 'Number', value: 17 }] },
+        {
+          type: 'LocalStmt', names: [vStr],
+          init: [{
+            type: 'CallExpr',
+            callee: { type: 'Ident', name: 'tostring' },
+            args: [{
+              type: 'BinExpr', op: 'or',
+              left: { type: 'Ident', name: vIn },
+              right: { type: 'String', value: '' }
+            }]
+          }]
+        },
+        {
+          type: 'NumericForStmt',
+          varName: vIdx,
+          start: { type: 'Number', value: 1 },
+          limit: { type: 'UnaryExpr', op: '#', arg: { type: 'Ident', name: vStr } },
+          step: { type: 'Number', value: 1 },
+          body: [{
+            type: 'AssignStmt',
+            targets: [{ type: 'Ident', name: vKey }],
+            values: [{
+              type: 'BinExpr', op: '%',
+              left: {
+                type: 'BinExpr', op: '+',
+                left: {
+                  type: 'BinExpr', op: '*',
+                  left: { type: 'Ident', name: vKey },
+                  right: { type: 'Number', value: 31 }
+                },
+                right: {
+                  type: 'CallExpr',
+                  callee: { type: 'MemberExpr', object: { type: 'Ident', name: 'string' }, prop: 'byte' },
+                  args: [{ type: 'Ident', name: vStr }, { type: 'Ident', name: vIdx }]
+                }
+              },
+              right: { type: 'Number', value: 65521 }
+            }]
+          }]
+        },
+        {
+          type: 'LocalFuncStmt',
+          name: vDs,
+          func: {
+            type: 'FunctionExpr',
+            params: [vTbl, vSalt, vStep],
+            isVararg: false,
+            body: [
+            { type: 'LocalStmt', names: [vOut], init: [{ type: 'String', value: '' }] },
+            {
+              type: 'NumericForStmt',
+              varName: vIdx,
+              start: { type: 'Number', value: 1 },
+              limit: { type: 'UnaryExpr', op: '#', arg: { type: 'Ident', name: vTbl } },
+              step: { type: 'Number', value: 1 },
+              body: [{
+                type: 'AssignStmt',
+                targets: [{ type: 'Ident', name: vOut }],
+                values: [{
+                  type: 'BinExpr', op: '..',
+                  left: { type: 'Ident', name: vOut },
+                  right: {
+                    type: 'CallExpr',
+                    callee: { type: 'MemberExpr', object: { type: 'Ident', name: 'string' }, prop: 'char' },
+                    args: [{
+                      type: 'BinExpr', op: '%',
+                      left: {
+                        type: 'BinExpr', op: '+',
+                        left: {
+                          type: 'BinExpr', op: '-',
+                          left: { type: 'IndexExpr', object: { type: 'Ident', name: vTbl }, index: { type: 'Ident', name: vIdx } },
+                          right: {
+                            type: 'BinExpr', op: '%',
+                            left: {
+                              type: 'BinExpr', op: '+',
+                              left: {
+                                type: 'BinExpr', op: '+',
+                                left: { type: 'Ident', name: vKey },
+                                right: {
+                                  type: 'BinExpr', op: '*',
+                                  left: { type: 'Ident', name: vIdx },
+                                  right: { type: 'Ident', name: vStep }
+                                }
+                              },
+                              right: { type: 'Ident', name: vSalt }
+                            },
+                            right: { type: 'Number', value: 256 }
+                          }
+                        },
+                        right: { type: 'Number', value: 256 }
+                      },
+                      right: { type: 'Number', value: 256 }
+                    }]
+                  }
+                }]
+              }]
+            },
+            { type: 'ReturnStmt', values: [{ type: 'Ident', name: vOut }] }
+          ]
+          }
+        },
+        { type: 'ReturnStmt', values: [fnExpr] }
+      ];
+
+      return {
+        type: 'CallExpr',
+        callee: {
+          type: 'ParenExpr',
+          expr: {
+            type: 'FunctionExpr',
+            params: [vIn],
+            isVararg: false,
+            body: iifeBody
+          }
+        },
+        args: [runtimeKeyExpr]
+      };
+    }
+
     function evalStaticBool(expr) {
       if (!expr) return null;
       if (expr.type === 'Bool') return expr.value;
@@ -1929,9 +2223,21 @@
         return node;
       }
 
-      // Call macros: LPH_ENCSTR, LPH_ENCNUM, LPH_OPAQUE, LPH_NO_VIRTUALIZE, LPH_JIT, etc.
+      // Call macros: LPH_ENCFUNC, LPH_ENCSTR, LPH_ENCNUM, LPH_OPAQUE, LPH_NO_VIRTUALIZE, LPH_JIT, etc.
       if (node.type === 'CallExpr' && node.callee && node.callee.type === 'Ident') {
         const fn = node.callee.name;
+        if (
+          (fn === 'LPH_ENCFUNC' || fn === 'LPH_FUNCENC' || fn === 'AEGIS_ENCFUNC') &&
+          node.args && node.args.length >= 3 &&
+          node.args[0] && node.args[0].type === 'FunctionExpr' &&
+          node.args[1] && node.args[1].type === 'String'
+        ) {
+          const targetFn = transformExpr(node.args[0]);
+          const compileKey = node.args[1].value;
+          const runtimeKeyExpr = transformExpr(node.args[2]);
+          macroStats.encFuncs = (macroStats.encFuncs || 0) + 1;
+          return makeKeyedEncryptedFunction(targetFn, compileKey, runtimeKeyExpr);
+        }
         const args = (node.args || []).map(transformExpr);
 
         if ((fn === 'LPH_ENCSTR' || fn === 'LPH_STRENC' || fn === 'AEGIS_ENCSTR') && args.length >= 1 && args[0].type === 'String') {
@@ -1996,7 +2302,7 @@
       } else if (node.type === 'TableExpr') {
         for (const f of (node.fields || [])) {
           if (f.key) f.key = transformExpr(f.key);
-          if (f.value) f.value = transformExpr(f.value);
+          if (f.val) f.val = transformExpr(f.val); if (f.value) f.value = transformExpr(f.value);
         }
       } else if (node.type === 'FunctionExpr') {
         node.body = transformBlock(node.body);
@@ -2083,14 +2389,15 @@
           st.cond = transformExpr(st.cond);
         } else if (st.type === 'NumericForStmt') {
           st.start = transformExpr(st.start);
-          st.stop = transformExpr(st.stop);
+          if (st.limit) st.limit = transformExpr(st.limit);
           if (st.step) st.step = transformExpr(st.step);
           st.body = transformBlock(st.body);
         } else if (st.type === 'GenericForStmt') {
           st.iters = (st.iters || []).map(transformExpr);
           st.body = transformBlock(st.body);
-        } else if (st.type === 'LocalFuncStmt') {
-          st.body = transformBlock(st.body);
+        } else if (st.type === 'LocalFuncStmt' || st.type === 'FuncStmt') {
+          if (st.func && st.func.body) st.func.body = transformBlock(st.func.body);
+          else if (st.body) st.body = transformBlock(st.body);
         }
         out.push(st);
       }
@@ -2285,6 +2592,8 @@ function injectJunkAst(ast, rng) {
     const opts = {
       vmProfile,
       enableMacros: options.enableMacros !== false,
+      vmCompression: options.vmCompression !== false,
+      multiIsa: options.multiIsa !== false,
       controlFlowFlattening: options.controlFlowFlattening !== false,
       constantEncryption: options.constantEncryption !== false,
       antiTamper: options.antiTamper !== false,
@@ -2336,7 +2645,7 @@ function injectJunkAst(ast, rng) {
 
     const tokens = tokenize(source);
     const ast = parse(tokens);
-    const macroStats = { obfuscatedFlags: 0, lineMacros: 0, encStrings: 0, encNumbers: 0, opaquePredicates: 0, unwrappedHints: 0, deadBranchesEliminated: 0 };
+    const macroStats = { obfuscatedFlags: 0, lineMacros: 0, encStrings: 0, encNumbers: 0, encFuncs: 0, opaquePredicates: 0, unwrappedHints: 0, deadBranchesEliminated: 0 };
     if (opts.enableMacros && !options._isStage2) {
       applyLuraphMacros(ast, rng, macroStats);
     }
@@ -2663,6 +2972,18 @@ function injectJunkAst(ast, rng) {
       writeU8(pRegStride);
       writeU32(pRegMod);
       writeU8(pConstStride);
+      let pOpMap = null;
+      if (opts.multiIsa) {
+        const nOps = opPerm.length;
+        const idxArr = Array.from({ length: nOps }, (_, idx) => idx);
+        pOpMap = rng.shuffle(idxArr);
+        const pOpInv = new Array(nOps);
+        for (let oi = 0; oi < nOps; oi++) pOpInv[pOpMap[oi]] = oi;
+        writeU8(nOps);
+        for (let oi = 0; oi < nOps; oi++) {
+          writeU8((pOpInv[oi] ^ ((pOpSalt + oi * 7) & 0xFF)) & 0xFF);
+        }
+      }
       writeU32(p.consts.length);
       for (const c of p.consts) {
         if (typeof c === 'number') {
@@ -2739,7 +3060,7 @@ function injectJunkAst(ast, rng) {
         for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
           if (rollSeeds.has(pc1)) curRoll = rollSeeds.get(pc1);
           rollArr[pc1 - 1] = curRoll;
-          const rawOp = opMap[p.code[pc1 - 1].op];
+          const rawOp = pOpMap ? pOpMap[opMap[p.code[pc1 - 1].op]] : opMap[p.code[pc1 - 1].op];
           curRoll = (curRoll * rollMul + rawOp + rollAdd) & 0xFF;
         }
       }
@@ -2750,7 +3071,16 @@ function injectJunkAst(ast, rng) {
       }
 
       writeU32(p.code.length);
-      if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions_v10 === 'function' && p.code.length > 0) {
+      if (opts.vmCompression) {
+        for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
+          const ins = p.code[pc1 - 1];
+          const rawOp = pOpMap ? pOpMap[opMap[ins.op]] : opMap[ins.op];
+          writeU8(rawOp & 0xFF);
+          writeU32(ins.a >>> 0);
+          writeU32(ins.b >>> 0);
+          writeU32(ins.c >>> 0);
+        }
+      } else if (opts.wasmCore && typeof opts.wasmCore.encode_proto_instructions_v10 === 'function' && p.code.length > 0) {
         const n = p.code.length;
         const rawOps = new Uint8Array(n);
         const rawA = new Uint32Array(n);
@@ -2758,7 +3088,7 @@ function injectJunkAst(ast, rng) {
         const rawC = new Uint32Array(n);
         for (let i = 0; i < n; i++) {
           const ins = p.code[i];
-          rawOps[i] = opMap[ins.op];
+          rawOps[i] = pOpMap ? pOpMap[opMap[ins.op]] : opMap[ins.op];
           rawA[i] = ins.a >>> 0;
           rawB[i] = ins.b >>> 0;
           rawC[i] = ins.c >>> 0;
@@ -2774,7 +3104,7 @@ function injectJunkAst(ast, rng) {
       } else {
         for (let pc1 = 1; pc1 <= p.code.length; pc1++) {
           const ins = p.code[pc1 - 1];
-          const rawOp = opMap[ins.op];
+          const rawOp = pOpMap ? pOpMap[opMap[ins.op]] : opMap[ins.op];
           const pcMod = pc1 % 251;
           const pcSq = pcMod * pcMod;
           const rVal = rollArr[pc1 - 1];
@@ -2793,6 +3123,70 @@ function injectJunkAst(ast, rng) {
     }
 
     serializeProto(rootProto);
+
+    let didCompress = false;
+    if (opts.vmCompression) {
+      // Hash-indexed LZ77 bytecode stream compression (1-byte mode prefix: 0x00=raw, 0x01=LZ77)
+      const inLen = bytes.length;
+      const comp = [1];
+      const head = new Int32Array(65536).fill(-1);
+      const litBuf = [];
+      const flushLit = () => {
+        let off = 0;
+        while (off < litBuf.length) {
+          const chunk = Math.min(128, litBuf.length - off);
+          comp.push(chunk - 1);
+          for (let j = 0; j < chunk; j++) comp.push(litBuf[off + j]);
+          off += chunk;
+        }
+        litBuf.length = 0;
+      };
+      let ip = 0;
+      while (ip < inLen) {
+        let bestLen = 0;
+        let bestDist = 0;
+        if (ip + 2 < inLen) {
+          const h = ((bytes[ip] << 8) ^ (bytes[ip + 1] << 4) ^ bytes[ip + 2]) & 0xFFFF;
+          const prev = head[h];
+          head[h] = ip;
+          if (prev >= 0) {
+            const dist = ip - prev;
+            if (dist >= 1 && dist <= 4095) {
+              const maxLen = Math.min(130, inLen - ip);
+              let mLen = 0;
+              while (mLen < maxLen && bytes[prev + mLen] === bytes[ip + mLen]) mLen++;
+              if (mLen >= 3) {
+                bestLen = mLen;
+                bestDist = dist;
+              }
+            }
+          }
+        }
+        if (bestLen >= 3) {
+          if (litBuf.length > 0) flushLit();
+          comp.push(128 + (bestLen - 3));
+          comp.push(bestDist & 0xFF);
+          comp.push((bestDist >>> 8) & 0xFF);
+          // Index intermediate positions for stronger compression
+          const endPos = Math.min(ip + bestLen, inLen - 2);
+          for (let k = ip + 1; k < endPos; k++) {
+            const kh = ((bytes[k] << 8) ^ (bytes[k + 1] << 4) ^ bytes[k + 2]) & 0xFFFF;
+            head[kh] = k;
+          }
+          ip += bestLen;
+        } else {
+          litBuf.push(bytes[ip]);
+          if (litBuf.length === 128) flushLit();
+          ip++;
+        }
+      }
+      if (litBuf.length > 0) flushLit();
+      if (comp.length + 512 < inLen) {
+        didCompress = true;
+        bytes.length = 0;
+        for (let ci = 0; ci < comp.length; ci++) bytes.push(comp[ci]);
+      }
+    }
 
     const masterKey = rng.nextInt(10000, 1048575);
     let checksum = chkInit & 0xFFFFF;
@@ -3452,6 +3846,10 @@ function injectJunkAst(ast, rng) {
       `[${kId.envLit}]=${encApiKey('_ENV')}` +
       `};`);
 
+    if (didCompress) {
+      // Pure-Lua LZ77 bytecode decompressor inside scoped block (zero extra top-level locals)
+      bodyParts.push(`do local ${v.sOut}=${v.raw};local ${v.t2},${v.t3},${v.t4},${v.t5}={},0,2,#${v.sOut};while ${v.t4}<=${v.t5} do local ${v.t6}=${v.sOut}[${v.t4}];${v.t4}=${v.t4}+1;if ${v.t6}<128 then local ${v.sl}=${v.t6}+1;for ${v.i}=0,${v.sl}-1 do ${v.t3}=${v.t3}+1;${v.t2}[${v.t3}]=${v.sOut}[${v.t4}+${v.i}] end;${v.t4}=${v.t4}+${v.sl} else local ${v.sl}=${v.t6}-125;local ${v.sk}=${v.sOut}[${v.t4}]+${v.sOut}[${v.t4}+1]*256;${v.t4}=${v.t4}+2;local ${v.sPrev}=${v.t3}-${v.sk};for ${v.i}=1,${v.sl} do ${v.t3}=${v.t3}+1;${v.t2}[${v.t3}]=${v.t2}[${v.sPrev}+${v.i}] end end end;${v.raw}=${v.t2} end;`);
+    }
     bodyParts.push(`local ${v.pos}=1;`);
     bodyParts.push(`local function ${v.ru8}()local ${v.t1}=${v.raw}[${v.pos}];${v.pos}=${v.pos}+1;return ${v.t1}+0 end;`);
     bodyParts.push(`local function ${v.ru32}()local ${v.t1}=${v.pos};${v.pos}=${v.t1}+4;return ${v.raw}[${v.t1}]+${v.raw}[${v.t1}+1]*256+${v.raw}[${v.t1}+2]*65536+${v.raw}[${v.t1}+3]*16777216.0 end;`);
@@ -3472,13 +3870,25 @@ function injectJunkAst(ast, rng) {
     }
 
     bodyParts.push(`local function ${v.rproto}()local ${v.p_np},${v.p_va},${v.p_ms},${v.p_psalt},${v.p_pbias},${v.p_pstride},${v.p_pmod},${v.p_cstride}=${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru8}(),${v.ru32}(),${v.ru8}(),${v.ru32}(),${v.ru8}();` +
+      (opts.multiIsa ? `local ${v.t1}={};local ${v.t2}=${v.ru8}();for ${v.i}=0,${v.t2}-1 do ${v.t1}[${v.i}]=${v.bxor}(${v.ru8}(),(${v.p_psalt}+${v.i}*7)%256) end;` : '') +
       `local ${v.p_nc}=${v.ru32}();local ${v.p_cs}={};for ${v.i}=1,${v.p_nc} do local ${v.p_ct}=${v.ru8}();local ${v.t6}=${v.i}*${v.p_cstride}+${kRef('kBias')};if ${v.p_ct}==${kRef('tagNum')} then ${v.p_cs}[${v.t6}]=${v.rf64}() elseif ${v.p_ct}==${kRef('tagStr')} then ${v.p_cs}[${v.t6}]=${v.rstr}() elseif ${v.p_ct}==${kRef('tagStrSplit')} then local ${v.shN}=${v.ru8}();local ${v.shT}={};for ${v.shI}=1,${v.shN} do ${v.shT}[${v.shI}]=${v.rstr}() end;${v.p_cs}[${v.t6}]={${obfNum(strSplitMarker)},${v.shT}} end end;` +
       `local ${v.p_ndc}=${v.ru8}();for ${v.i}=1,${v.p_ndc} do ${v.p_cs}[${v.i}*${v.p_cstride}+${kRef('kBias')}+1]=${v.rstr}() end;` +
       `local ${v.p_nu}=${v.ru32}();local ${v.p_us}={};for ${v.i}=1,${v.p_nu} do ${v.p_us}[${v.i}]={${v.ru8}(),${v.ru8}()} end;` +
       `local ${v.p_rn}=${v.ru32}();local ${v.p_rs}={};for ${v.i}=1,${v.p_rn} do local ${v.p_rk}=${v.ru32}();${v.p_rs}[${v.p_rk}]=${v.ru8}() end;` +
-      `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};for ${v.i}=1,${v.p_ni} do local ${v.t5}=${v.pos};${v.pos}=${v.t5}+13;local ${v.p_it}={};${v.p_it}[${idxOp}]=${v.raw}[${v.t5}]+0;${v.p_it}[${idxA}]=${v.raw}[${v.t5}+1]+${v.raw}[${v.t5}+2]*256+${v.raw}[${v.t5}+3]*65536+${v.raw}[${v.t5}+4]*16777216.0;${v.p_it}[${idxB}]=${v.raw}[${v.t5}+5]+${v.raw}[${v.t5}+6]*256+${v.raw}[${v.t5}+7]*65536+${v.raw}[${v.t5}+8]*16777216.0;${v.p_it}[${idxC}]=${v.raw}[${v.t5}+9]+${v.raw}[${v.t5}+10]*256+${v.raw}[${v.t5}+11]*65536+${v.raw}[${v.t5}+12]*16777216.0;${v.p_cd}[${v.i}]=${v.p_it} end;` +
+      (opts.vmCompression
+        ? `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};local ${v.roll}=0;for ${v.i}=1,${v.p_ni} do ` +
+          (opts.rollingOpcodes ? `local ${v.rsVal}=${v.p_rs}[${v.i}];if ${v.rsVal} then ${v.roll}=${v.rsVal} end;` : '') +
+          `local ${v.t5}=${v.pos};${v.pos}=${v.t5}+13;local ${v.pcMod}=${v.i}%251;local ${v.t6}=${v.pcMod}*${v.pcMod};local ${v.op}=${v.raw}[${v.t5}]+0;local ${v.p_it}={};` +
+          `${v.p_it}[${idxOp}]=${v.bxor}(${v.op},(${v.i}*${kRef('opSalt1')}+${v.t6}*${kRef('opQuadSalt')}+${kRef('opSalt2Dyn')}+${v.p_psalt}+${v.roll})%256);` +
+          `${v.p_it}[${idxA}]=((${v.raw}[${v.t5}+1]+${v.raw}[${v.t5}+2]*256+${v.raw}[${v.t5}+3]*65536+${v.raw}[${v.t5}+4]*16777216.0)+(${v.i}*${kRef('aSalt1')}+${v.t6}*${kRef('aQuadSalt')}+${kRef('aSalt2Dyn')}+${v.roll}*${kRef('aRollMul')}))%4294967296;` +
+          `${v.p_it}[${idxB}]=((${v.raw}[${v.t5}+5]+${v.raw}[${v.t5}+6]*256+${v.raw}[${v.t5}+7]*65536+${v.raw}[${v.t5}+8]*16777216.0)+(${v.i}*${kRef('bSalt1')}+${v.t6}*${kRef('bQuadSalt')}+${kRef('bSalt2Dyn')}+${v.roll}*${kRef('bRollMul')}))%4294967296;` +
+          `${v.p_it}[${idxC}]=((${v.raw}[${v.t5}+9]+${v.raw}[${v.t5}+10]*256+${v.raw}[${v.t5}+11]*65536+${v.raw}[${v.t5}+12]*16777216.0)+(${v.i}*${kRef('cSalt1')}+${v.t6}*${kRef('cQuadSalt')}+${kRef('cSalt2Dyn')}+${v.roll}*${kRef('cRollMul')}))%4294967296;` +
+          (opts.rollingOpcodes ? `${v.roll}=(${v.roll}*${kRef('rollMul')}+${v.op}+${kRef('rollAdd')})%256;` : '') +
+          `${v.p_cd}[${v.i}]=${v.p_it} end;`
+        : `local ${v.p_ni}=${v.ru32}();local ${v.p_cd}={};for ${v.i}=1,${v.p_ni} do local ${v.t5}=${v.pos};${v.pos}=${v.t5}+13;local ${v.p_it}={};${v.p_it}[${idxOp}]=${v.raw}[${v.t5}]+0;${v.p_it}[${idxA}]=${v.raw}[${v.t5}+1]+${v.raw}[${v.t5}+2]*256+${v.raw}[${v.t5}+3]*65536+${v.raw}[${v.t5}+4]*16777216.0;${v.p_it}[${idxB}]=${v.raw}[${v.t5}+5]+${v.raw}[${v.t5}+6]*256+${v.raw}[${v.t5}+7]*65536+${v.raw}[${v.t5}+8]*16777216.0;${v.p_it}[${idxC}]=${v.raw}[${v.t5}+9]+${v.raw}[${v.t5}+10]*256+${v.raw}[${v.t5}+11]*65536+${v.raw}[${v.t5}+12]*16777216.0;${v.p_cd}[${v.i}]=${v.p_it} end;`
+      ) +
       `local ${v.p_npr}=${v.ru32}();local ${v.p_ps}={};for ${v.i}=1,${v.p_npr} do ${v.p_ps}[${v.i}]=${v.rproto}() end;` +
-      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};${v.p_res}[${idxPStride}]=${v.p_pstride};${v.p_res}[${idxPMod}]=${v.p_pmod};${v.p_res}[${idxPCStride}]=${v.p_cstride};${v.p_res}[${idxRSync}]=${v.p_rs};${v.p_res}[${idxDecoyA}]={};${v.p_res}[${idxDecoyB}]=${v.p_ni};return ${v.p_res} end;`);
+      `local ${v.p_res}={};${v.p_res}[${idxParams}]=${v.p_np};${v.p_res}[${idxVararg}]=${v.p_va};${v.p_res}[${idxStack}]=${v.p_ms};${v.p_res}[${idxConsts}]=${v.p_cs};${v.p_res}[${idxUpvals}]=${v.p_us};${v.p_res}[${idxCode}]=${v.p_cd};${v.p_res}[${idxProtos}]=${v.p_ps};${v.p_res}[${idxPSalt}]=${v.p_psalt};${v.p_res}[${idxPBias}]=${v.p_pbias};${v.p_res}[${idxPStride}]=${v.p_pstride};${v.p_res}[${idxPMod}]=${v.p_pmod};${v.p_res}[${idxPCStride}]=${v.p_cstride};${v.p_res}[${idxRSync}]=${v.p_rs};${v.p_res}[${idxDecoyA}]=${opts.multiIsa ? v.t1 : '{}'};${v.p_res}[${idxDecoyB}]=${v.p_ni};return ${v.p_res} end;`);
 
     bodyParts.push(`local ${v.t1},${v.root}=${v.pcallFn}(${v.rproto});if not ${v.t1} or not ${v.root} then return nil end;`);
     if (opts.antiDump) { bodyParts.push(`${v.chunkTbl}=nil;${v.idxTbl}=nil;${v.payloadBuf}=nil;${v.payload}=nil;${v.raw}=nil;`); }
@@ -3501,6 +3911,7 @@ function injectJunkAst(ast, rng) {
       `local ${v.b}=(${v.ins}[${idxB}]-(${v.pc}*${kRef('bSalt1')}+${v.t6}*${kRef('bQuadSalt')}+${kRef('bSalt2Dyn')}+${v.roll}*${kRef('bRollMul')}))%4294967296;if ${v.b}>=2147483648 then ${v.b}=${v.b}-4294967296 end;` +
       `local ${v.c}=(${v.ins}[${idxC}]-(${v.pc}*${kRef('cSalt1')}+${v.t6}*${kRef('cQuadSalt')}+${kRef('cSalt2Dyn')}+${v.roll}*${kRef('cRollMul')}))%4294967296;if ${v.c}>=2147483648 then ${v.c}=${v.c}-4294967296 end;` +
       (opts.rollingOpcodes ? `${v.roll}=(${v.roll}*${kRef('rollMul')}+${v.op}+${kRef('rollAdd')})%256;` : '') +
+      (opts.multiIsa ? `${v.op}=${v.proto}[${idxDecoyA}][${v.op}];` : '') +
       `${v.pc}=${v.pc}+1;${dispatchCode} end end end;`);
 
     // Strict Two-Phase Execution Gate with full 4-salt cryptographic seal
@@ -3563,7 +3974,8 @@ function injectJunkAst(ast, rng) {
 
   return { obfuscate, tokenize, parse, compileChunk, extractForensicId, bundleModules };
 }));
-  </script>
+
+</script>
   <script>
 (function () {
     const PRESETS = {
