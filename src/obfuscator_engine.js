@@ -2282,6 +2282,7 @@ function injectJunkAst(ast, rng) {
       enableMacros: options.enableMacros !== false,
       vmCompression: options.vmCompression !== false,
       multiIsa: options.multiIsa !== false,
+      robloxAntiFreeze: options.robloxAntiFreeze !== false,
       controlFlowFlattening: options.controlFlowFlattening !== false,
       constantEncryption: options.constantEncryption !== false,
       antiTamper: options.antiTamper !== false,
@@ -2423,7 +2424,7 @@ function injectJunkAst(ast, rng) {
       strMul: nextProtoKey(), strFbMul: nextProtoKey(), strSeedXor: nextProtoKey(),
       numMul: nextProtoKey(), kBias: nextProtoKey(),
       tagNum: nextProtoKey(), tagStr: nextProtoKey(), tagStrSplit: nextProtoKey(),
-      envLit: nextProtoKey(), tblLit: nextProtoKey(), hashLit: nextProtoKey()
+      envLit: nextProtoKey(), tblLit: nextProtoKey(), hashLit: nextProtoKey(), rbxWait: nextProtoKey()
     };
 
     // Jump-safe peephole pass for V10 Superoperators (including conditional-jump fusion)
@@ -3151,7 +3152,7 @@ function injectJunkAst(ast, rng) {
       const kind = rng.nextInt(0, 2);
       if (kind === 0) return `(((${v.opSaltVar}*${v.opSaltVar}+${v.opSaltVar})%2)==0)`;
       if (kind === 1) return `(((${n}*${n}+${n})%2)==0)`;
-      return `(${v.bxor}(${n},${n})==0)`;
+      return `(((${n}*${n}+1)>0))`;
     }
 
     const kRef = (name) => `${v.kTbl}[${kId[name]}]`;
@@ -3462,7 +3463,7 @@ function injectJunkAst(ast, rng) {
 
     const decodeBlock = `if #${v.alpha}~=64 or ${v.type}(${v.payload})~=${encApiKey('string')} then ${v.tamperFlag}=0 end;` +
       `local ${v.plen}=#${v.payload};if ${v.plen}%4~=0 then ${v.tamperFlag}=0 end;` +
-      `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then local ${v.t5}=0;${isInnerFast ? `local ${v.t4}=${v.env}[${encApiKey('task')}];${v.t4}=${v.t4} and ${v.t4}[${encApiKey('wait')}];` : ''}for ${v.i}=1,${v.plen},4 do ${isInnerFast ? `if ${v.t4} and ${v.i}>1 and ${v.i}%12000==1 then ${v.t4}() end;` : ''}local ${v.c1}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i})];local ${v.c2}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+1)];local ${v.c3}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+2)];local ${v.c4}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+3)];` +
+      `if ${v.tamperFlag}==${obfNum(tamperOkVal)} then local ${v.t5}=0;local ${v.t4}=${v.env}[${encApiKey('task')}];${v.t4}=${v.t4} and ${v.t4}[${encApiKey('wait')}];for ${v.i}=1,${v.plen},4 do if ${v.t4} and ${v.i}>1 and ${v.i}%24000==1 then ${v.t4}() end;local ${v.c1}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i})];local ${v.c2}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+1)];local ${v.c3}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+2)];local ${v.c4}=${v.alphaMap}[${v.sbyte}(${v.payload},${v.i}+3)];` +
       `if not(${v.c1} and ${v.c2} and ${v.c3} and ${v.c4})then ${v.tamperFlag}=0;break end;` +
       `local ${v.cn}=${v.c1}*262144+${v.c2}*4096+${v.c3}*64+${v.c4};${v.t5}=${v.t5}+1;${v.raw}[${v.t5}]=${v.band}(${v.rshift}(${v.cn},16),255);${v.t5}=${v.t5}+1;${v.raw}[${v.t5}]=${v.band}(${v.rshift}(${v.cn},8),255);${v.t5}=${v.t5}+1;${v.raw}[${v.t5}]=${v.band}(${v.cn},255) end;` +
       `for ${v.i}=1,${v.pad} do ${v.raw}[#${v.raw}]=nil end end;`;
@@ -3535,7 +3536,8 @@ function injectJunkAst(ast, rng) {
       `[${kId.tagStrSplit}]=${obfNum(tagStrSplit)},` +
       `[${kId.envLit}]=${encApiKey('_ENV')},` +
       `[${kId.tblLit}]=${encApiKey('table')},` +
-      `[${kId.hashLit}]=${encApiKey('#')}` +
+      `[${kId.hashLit}]=${encApiKey('#')},` +
+      `[${kId.rbxWait}]=(function()local _tk=${v.env}[${encApiKey('task')}];local _tw=(${v.type}(_tk)==${encApiKey('table')} and ${v.type}(_tk[${encApiKey('wait')}])==${encApiKey('function')})and _tk[${encApiKey('wait')}]or nil;if not _tw then return nil end;local _co=${v.env}[${encApiKey('coroutine')}];local _iy=(${v.type}(_co)==${encApiKey('table')} and ${v.type}(_co[${encApiKey('isyieldable')}])==${encApiKey('function')})and _co[${encApiKey('isyieldable')}]or nil;return function()if not _iy or _iy() then _tw() end end end)()` +
       `};`);
 
     if (didCompress) {
@@ -3613,8 +3615,8 @@ function injectJunkAst(ast, rng) {
       `local ${v.roll}=0;local ${v.pc}=1;local ${v.top}=0;local ${v.openUp}={};` +
       `local function ${v.closeUp}(${v.cFrom})for ${v.ck},${v.cu} in ${v.pairsFn}(${v.openUp})do if ${v.ck}>=${v.cFrom} then ${v.cu}[1]=1;${v.cu}[2]=${v.R}[${v.cu}[3]];${v.openUp}[${v.ck}]=nil end end end;` +
       (isOpal
-        ? `local ${v.t4}=${v.proto}[${idxDecoyB}];while true do local ${v.op}=${v.code}[${v.pc}];if not ${v.op} then ${v.trapFn}();return end;local ${v.a}=${v.rSync}[${v.pc}];local ${v.b}=${v.shT}[${v.pc}];local ${v.c}=${v.t4}[${v.pc}];${v.pc}=${v.pc}+1;${dispatchCode} end end end;`
-        : `while true do local ${v.ins}=${v.code}[${v.pc}];if not ${v.ins} then ${v.trapFn}();return end;` +
+        ? `local ${v.t4}=${v.proto}[${idxDecoyB}];` + (opts.robloxAntiFreeze ? `local ${v.t3}=${kRef('rbxWait')};local ${v.t2}=0;` : '') + `while true do ` + (opts.robloxAntiFreeze ? `if ${v.t3} then ${v.t2}=${v.t2}+1;if ${v.t2}>=40000 then ${v.t2}=0;${v.t3}() end end;` : '') + `local ${v.op}=${v.code}[${v.pc}];if not ${v.op} then ${v.trapFn}();return end;local ${v.a}=${v.rSync}[${v.pc}];local ${v.b}=${v.shT}[${v.pc}];local ${v.c}=${v.t4}[${v.pc}];${v.pc}=${v.pc}+1;${dispatchCode} end end end;`
+        : (opts.robloxAntiFreeze ? `local ${v.t3}=${kRef('rbxWait')};local ${v.t2}=0;` : '') + `while true do ` + (opts.robloxAntiFreeze ? `if ${v.t3} then ${v.t2}=${v.t2}+1;if ${v.t2}>=25000 then ${v.t2}=0;${v.t3}() end end;` : '') + `local ${v.ins}=${v.code}[${v.pc}];if not ${v.ins} then ${v.trapFn}();return end;` +
           (opts.rollingOpcodes ? `local ${v.rsVal}=${v.rSync}[${v.pc}];if ${v.rsVal} then ${v.roll}=${v.rsVal} end;` : '') +
           `local ${v.pcMod}=${v.pc}%251;local ${v.t6}=${v.pcMod}*${v.pcMod};` +
           `local ${v.op}=${v.bxor}(${v.ins}[${idxOp}],(${v.pc}*${v.b1}+${v.t6}*${v.b2}+${v.b3}+${v.pSalt}+${v.roll})%256);` +
